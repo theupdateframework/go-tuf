@@ -446,7 +446,14 @@ func (cfg *MultiRepoConfig) EnsurePathsExist() error {
 	if cfg.DisableLocalCache {
 		return nil
 	}
-	for _, path := range []string{cfg.LocalMetadataDir, cfg.LocalTargetsDir} {
+	paths := []string{cfg.LocalMetadataDir}
+	// LocalTargetsDir is optional: when it is not set, each repository stores
+	// its targets under its own metadata directory, which the repository's
+	// Updater creates
+	if cfg.LocalTargetsDir != "" {
+		paths = append(paths, cfg.LocalTargetsDir)
+	}
+	for _, path := range paths {
 		// Use 0700 for cache directories: only the owner can read, write, and
 		// access the directory. This prevents other users on shared systems from
 		// reading or writing to the TUF cache, which could be a security risk.
