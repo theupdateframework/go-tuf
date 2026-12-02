@@ -19,6 +19,7 @@ package multirepo
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
@@ -639,4 +640,33 @@ func TestGetTargetInfoMatchIsOSIndependent(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestNewDefaultsTargetsDirPerRepository checks that LocalTargetsDir is
+// optional: when it is not set, each repository gets a "targets" directory
+// under its own metadata directory.
+func TestNewDefaultsTargetsDirPerRepository(t *testing.T) {
+	repoURL, rootBytes := serveSimulator(t)
+	mapJSON := fmt.Sprintf(`{
+		"repositories": {
+			"test-repo": [%q]
+		},
+		"mapping": [
+			{
+				"paths": ["*"],
+				"repositories": ["test-repo"],
+				"threshold": 1,
+				"terminating": true
+			}
+		]
+	}`, repoURL)
+
+	cfg, err := NewConfig([]byte(mapJSON), map[string][]byte{"test-repo": rootBytes})
+	require.NoError(t, err)
+	cfg.LocalMetadataDir = t.TempDir()
+	// LocalTargetsDir is intentionally left empty
+
+	_, err = New(cfg)
+	require.NoError(t, err)
+	assert.DirExists(t, filepath.Join(cfg.LocalMetadataDir, "test-repo", "targets"))
 }
