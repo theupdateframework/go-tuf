@@ -108,12 +108,14 @@ func (cfg *UpdaterConfig) EnsurePathsExist() error {
 		return nil
 	}
 
-	paths := []string{cfg.LocalMetadataDir, cfg.LocalTargetsDir}
-	if cfg.MetadataStore != nil {
-		paths = nil
-		if cfg.LocalTargetsDir != "" {
-			paths = append(paths, cfg.LocalTargetsDir)
-		}
+	var paths []string
+	if cfg.MetadataStore == nil {
+		paths = append(paths, cfg.LocalMetadataDir)
+	}
+	// LocalTargetsDir is optional: it is only used to derive the path of a
+	// target file when the caller does not provide one
+	if cfg.LocalTargetsDir != "" {
+		paths = append(paths, cfg.LocalTargetsDir)
 	}
 	for _, path := range paths {
 		// Use 0700 for cache directories: only the owner can read, write, and
