@@ -27,6 +27,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -3048,6 +3049,58 @@ func TestTargetFileBlake2bHashes(t *testing.T) {
 	_, err = TargetFile().FromBytes("abc.txt", data, "blake2b-512")
 	assert.ErrorIs(t, err, &ErrValue{})
 	assert.ErrorContains(t, err, "unsupported hashing algorithm - blake2b-512")
+}
+
+func TestRegisterHashAlgorithm(t *testing.T) {
+	data := []byte("abc")
+	sha384Sum := sha512.Sum384(data)
+	metaFile := MetaFile(1)
+	metaFile.Hashes = Hashes{"sha384": sha384Sum[:]}
+
+	// "sha384" is not registered by default
+	_, err := TargetFile().FromBytes("abc.txt", data, "sha384")
+	assert.ErrorIs(t, err, &ErrValue{})
+	assert.ErrorContains(t, err, "unsupported hashing algorithm - sha384")
+	err = metaFile.VerifyLengthHashes(data)
+	assert.ErrorIs(t, err, &ErrLengthOrHashMismatch{})
+	assert.ErrorContains(t, err, "unknown hashing algorithm - sha384")
+
+	RegisterHashAlgorithm("sha384", sha512.New384)
+	t.Cleanup(func() {
+		hashAlgorithmsMu.Lock()
+		defer hashAlgorithmsMu.Unlock()
+		delete(hashAlgorithms, "sha384")
+	})
+
+	targetFile, err := TargetFile().FromBytes("abc.txt", data, "sha384")
+	assert.NoError(t, err)
+	assert.Equal(t, metaFile.Hashes, targetFile.Hashes)
+	assert.NoError(t, targetFile.VerifyLengthHashes(data))
+	assert.NoError(t, metaFile.VerifyLengthHashes(data))
+	err = metaFile.VerifyLengthHashes([]byte("abd"))
+	assert.ErrorIs(t, err, &ErrLengthOrHashMismatch{})
+	assert.ErrorContains(t, err, "mismatch for algorithm sha384")
+
+	// neither the default algorithms nor registered ones can be replaced
+	for _, name := range []string{"sha256", "sha512", "blake2b", "blake2b-256", "sha384"} {
+		assert.PanicsWithValue(t, "metadata: RegisterHashAlgorithm called twice for "+name, func() {
+			RegisterHashAlgorithm(name, sha512.New)
+		})
+	}
+	sha256Sum := sha256.Sum256(data)
+	targetFile, err = TargetFile().FromBytes("abc.txt", data, "sha256", "sha384")
+	assert.NoError(t, err)
+	assert.Equal(t, Hashes{"sha256": sha256Sum[:], "sha384": sha384Sum[:]}, targetFile.Hashes)
+
+	assert.PanicsWithValue(t, "metadata: RegisterHashAlgorithm called with an empty name", func() {
+		RegisterHashAlgorithm("", sha512.New384)
+	})
+	assert.PanicsWithValue(t, "metadata: RegisterHashAlgorithm called with a nil function for sha224", func() {
+		RegisterHashAlgorithm("sha224", nil)
+	})
+	_, err = TargetFile().FromBytes("abc.txt", data, "sha224")
+	assert.ErrorIs(t, err, &ErrValue{})
+	assert.ErrorContains(t, err, "unsupported hashing algorithm - sha224")
 }
 
 func TestIsDelegatedRole(t *testing.T) {
