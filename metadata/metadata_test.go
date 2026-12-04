@@ -3114,6 +3114,11 @@ func TestSuccinctRolesBitLengthValidation(t *testing.T) {
 }
 
 func TestFromBytesRejectsNullMapValues(t *testing.T) {
+	// With every required top-level role present, the null under test is the
+	// only thing wrong with a root payload.
+	const role = `{"keyids":[],"threshold":1}`
+	const topLevelRoles = `"root":` + role + `,"snapshot":` + role + `,"targets":` + role + `,"timestamp":` + role
+
 	testCases := []struct {
 		name        string
 		input       string
@@ -3127,11 +3132,31 @@ func TestFromBytesRejectsNullMapValues(t *testing.T) {
 				_, err := Root().FromBytes(data)
 				return err
 			},
+			expectedErr: `keys entry "keyid" is null` + "\n" +
+				`value error: roles is missing required top-level role "root"`,
+		},
+		{
+			name:  "root key with top-level roles",
+			input: `{"signed":{"_type":"root","spec_version":"1.0.31","version":1,"keys":{"keyid":null},"roles":{` + topLevelRoles + `}}}`,
+			parse: func(data []byte) error {
+				_, err := Root().FromBytes(data)
+				return err
+			},
 			expectedErr: `keys entry "keyid" is null`,
 		},
 		{
 			name:  "root keys map",
 			input: `{"signed":{"_type":"root","spec_version":"1.0.31","version":1,"keys":null,"roles":{}}}`,
+			parse: func(data []byte) error {
+				_, err := Root().FromBytes(data)
+				return err
+			},
+			expectedErr: `keys must not be null` + "\n" +
+				`value error: roles is missing required top-level role "root"`,
+		},
+		{
+			name:  "root keys map with top-level roles",
+			input: `{"signed":{"_type":"root","spec_version":"1.0.31","version":1,"keys":null,"roles":{` + topLevelRoles + `}}}`,
 			parse: func(data []byte) error {
 				_, err := Root().FromBytes(data)
 				return err
@@ -3145,7 +3170,28 @@ func TestFromBytesRejectsNullMapValues(t *testing.T) {
 				_, err := Root().FromBytes(data)
 				return err
 			},
-			expectedErr: `roles entry "root" is null`,
+			expectedErr: `roles entry "root" is null` + "\n" +
+				`value error: roles is missing required top-level role "root"`,
+		},
+		{
+			name:  "root additional role",
+			input: `{"signed":{"_type":"root","spec_version":"1.0.31","version":1,"keys":{},"roles":{` + topLevelRoles + `,"mirrors":null}}}`,
+			parse: func(data []byte) error {
+				_, err := Root().FromBytes(data)
+				return err
+			},
+			expectedErr: `roles entry "mirrors" is null`,
+		},
+		{
+			name:  "root missing maps",
+			input: `{"signed":{"_type":"root","spec_version":"1.0.31","version":1}}`,
+			parse: func(data []byte) error {
+				_, err := Root().FromBytes(data)
+				return err
+			},
+			expectedErr: `keys must not be null` + "\n" +
+				`roles must not be null` + "\n" +
+				`value error: roles is missing required top-level role "root"`,
 		},
 		{
 			name:  "snapshot meta",
@@ -3163,7 +3209,27 @@ func TestFromBytesRejectsNullMapValues(t *testing.T) {
 				_, err := Timestamp().FromBytes(data)
 				return err
 			},
-			expectedErr: `meta entry "snapshot.json" is null`,
+			expectedErr: `meta entry "snapshot.json" is null` + "\n" +
+				`meta is missing required "snapshot.json" entry`,
+		},
+		{
+			name:  "timestamp additional meta",
+			input: `{"signed":{"_type":"timestamp","spec_version":"1.0.31","version":1,"meta":{"snapshot.json":{"version":1},"other.json":null}}}`,
+			parse: func(data []byte) error {
+				_, err := Timestamp().FromBytes(data)
+				return err
+			},
+			expectedErr: `meta entry "other.json" is null`,
+		},
+		{
+			name:  "timestamp meta map",
+			input: `{"signed":{"_type":"timestamp","spec_version":"1.0.31","version":1,"meta":null}}`,
+			parse: func(data []byte) error {
+				_, err := Timestamp().FromBytes(data)
+				return err
+			},
+			expectedErr: `meta must not be null` + "\n" +
+				`meta is missing required "snapshot.json" entry (meta is null)`,
 		},
 		{
 			name:  "timestamp missing snapshot meta",
@@ -3200,6 +3266,15 @@ func TestFromBytesRejectsNullMapValues(t *testing.T) {
 				return err
 			},
 			expectedErr: `delegation keys entry "keyid" is null`,
+		},
+		{
+			name:  "delegation keys map",
+			input: `{"signed":{"_type":"targets","spec_version":"1.0.31","version":1,"targets":{},"delegations":{"keys":null}}}`,
+			parse: func(data []byte) error {
+				_, err := Targets().FromBytes(data)
+				return err
+			},
+			expectedErr: `delegation keys must not be null`,
 		},
 	}
 
@@ -3498,9 +3573,13 @@ func TestRootFromBytesRequiresTopLevelRoles(t *testing.T) {
 func TestDelegationsRejectDuplicateRoleNames(t *testing.T) {
 	// The name of a delegated role must be unique in its delegations object.
 	tests := []struct {
-		name    string
-		roles   []string
-		wantErr string
+		name  string
+		roles []string
+		// wantErr is the error from FromBytes, which checks that the names
+		// are unique. wantJSONErr is the error from decoding the delegations
+		// object on its own, which does not.
+		wantErr     string
+		wantJSONErr string
 	}{
 		{name: "no roles", roles: []string{}},
 		{name: "unique", roles: []string{"a", "b", "c"}},
@@ -3509,7 +3588,7 @@ func TestDelegationsRejectDuplicateRoleNames(t *testing.T) {
 		{name: "differ by whitespace", roles: []string{"dup", "dup "}},
 		{name: "adjacent", roles: []string{"dup", "dup"}, wantErr: `duplicate delegated role name "dup"`},
 		{name: "not adjacent", roles: []string{"dup", "a", "b", "dup"}, wantErr: `duplicate delegated role name "dup"`},
-		{name: "empty names", roles: []string{"", ""}, wantErr: `delegated role name must not be empty`},
+		{name: "empty names", roles: []string{"", ""}, wantErr: `delegated role name must not be empty`, wantJSONErr: `delegated role name must not be empty`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -3535,13 +3614,19 @@ func TestDelegationsRejectDuplicateRoleNames(t *testing.T) {
 			assert.NoError(t, err)
 			_, targetsErr := Targets().FromBytes(data)
 
-			for _, err := range []error{delegationsErr, targetsErr} {
-				if tt.wantErr == "" {
-					assert.NoError(t, err)
+			for _, got := range []struct {
+				err     error
+				wantErr string
+			}{
+				{delegationsErr, tt.wantJSONErr},
+				{targetsErr, tt.wantErr},
+			} {
+				if got.wantErr == "" {
+					assert.NoError(t, got.err)
 					continue
 				}
-				assert.ErrorIs(t, err, &ErrValue{})
-				assert.ErrorContains(t, err, tt.wantErr)
+				assert.ErrorIs(t, got.err, &ErrValue{})
+				assert.ErrorContains(t, got.err, got.wantErr)
 			}
 		})
 	}
