@@ -20,11 +20,17 @@ package metadata
 import (
 	"crypto/sha256"
 	"crypto/sha512"
+	"errors"
+	"fmt"
 	"hash"
 	"sync"
 
 	"golang.org/x/crypto/blake2b"
 )
+
+// ErrHashAlgorithmAlreadyRegistered is returned by RegisterHashAlgorithm when
+// a hash algorithm is already registered under the given name
+var ErrHashAlgorithmAlreadyRegistered = errors.New("hash algorithm already registered")
 
 var (
 	hashAlgorithmsMu sync.RWMutex
@@ -50,22 +56,35 @@ var (
 // BLAKE2b names match the ones used by python-tuf, so metadata using them is
 // portable between the two implementations.
 //
-// RegisterHashAlgorithm is usually called from an init function. It panics if
-// name is empty, if newHash is nil or if an algorithm is already registered
-// under name, so a registered algorithm can never be replaced.
-func RegisterHashAlgorithm(name string, newHash func() hash.Hash) {
+// RegisterHashAlgorithm is usually called from an init function. A registered
+// algorithm can never be replaced: if an algorithm is already registered under
+// name, RegisterHashAlgorithm returns an error wrapping
+// ErrHashAlgorithmAlreadyRegistered. Checking for it with errors.Is lets an
+// application keep working if a later release of go-tuf registers the same
+// algorithm by default. An empty name or a nil newHash is reported as an
+// ErrValue. Use MustRegisterHashAlgorithm to panic on any error instead.
+func RegisterHashAlgorithm(name string, newHash func() hash.Hash) error {
 	if name == "" {
-		panic("metadata: RegisterHashAlgorithm called with an empty name")
+		return &ErrValue{Msg: "hash algorithm name must not be empty"}
 	}
 	if newHash == nil {
-		panic("metadata: RegisterHashAlgorithm called with a nil function for " + name)
+		return &ErrValue{Msg: fmt.Sprintf("hash function for %s must not be nil", name)}
 	}
 	hashAlgorithmsMu.Lock()
 	defer hashAlgorithmsMu.Unlock()
 	if _, ok := hashAlgorithms[name]; ok {
-		panic("metadata: RegisterHashAlgorithm called twice for " + name)
+		return fmt.Errorf("%w: %s", ErrHashAlgorithmAlreadyRegistered, name)
 	}
 	hashAlgorithms[name] = newHash
+	return nil
+}
+
+// MustRegisterHashAlgorithm is like RegisterHashAlgorithm but panics with the
+// returned error if the hash algorithm cannot be registered
+func MustRegisterHashAlgorithm(name string, newHash func() hash.Hash) {
+	if err := RegisterHashAlgorithm(name, newHash); err != nil {
+		panic(err)
+	}
 }
 
 // newHasher returns a new hash.Hash for the hash algorithm registered under

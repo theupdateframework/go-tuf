@@ -3065,12 +3065,13 @@ func TestRegisterHashAlgorithm(t *testing.T) {
 	assert.ErrorIs(t, err, &ErrLengthOrHashMismatch{})
 	assert.ErrorContains(t, err, "unknown hashing algorithm - sha384")
 
-	RegisterHashAlgorithm("sha384", sha512.New384)
 	t.Cleanup(func() {
 		hashAlgorithmsMu.Lock()
 		defer hashAlgorithmsMu.Unlock()
 		delete(hashAlgorithms, "sha384")
+		delete(hashAlgorithms, "sha224")
 	})
+	assert.NoError(t, RegisterHashAlgorithm("sha384", sha512.New384))
 
 	targetFile, err := TargetFile().FromBytes("abc.txt", data, "sha384")
 	assert.NoError(t, err)
@@ -3083,8 +3084,11 @@ func TestRegisterHashAlgorithm(t *testing.T) {
 
 	// neither the default algorithms nor registered ones can be replaced
 	for _, name := range []string{"sha256", "sha512", "blake2b", "blake2b-256", "sha384"} {
-		assert.PanicsWithValue(t, "metadata: RegisterHashAlgorithm called twice for "+name, func() {
-			RegisterHashAlgorithm(name, sha512.New)
+		err = RegisterHashAlgorithm(name, sha512.New)
+		assert.ErrorIs(t, err, ErrHashAlgorithmAlreadyRegistered)
+		assert.EqualError(t, err, "hash algorithm already registered: "+name)
+		assert.PanicsWithError(t, "hash algorithm already registered: "+name, func() {
+			MustRegisterHashAlgorithm(name, sha512.New)
 		})
 	}
 	sha256Sum := sha256.Sum256(data)
@@ -3092,15 +3096,31 @@ func TestRegisterHashAlgorithm(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, Hashes{"sha256": sha256Sum[:], "sha384": sha384Sum[:]}, targetFile.Hashes)
 
-	assert.PanicsWithValue(t, "metadata: RegisterHashAlgorithm called with an empty name", func() {
-		RegisterHashAlgorithm("", sha512.New384)
+	err = RegisterHashAlgorithm("", sha512.New384)
+	assert.ErrorIs(t, err, &ErrValue{})
+	assert.EqualError(t, err, "value error: hash algorithm name must not be empty")
+	assert.PanicsWithError(t, "value error: hash algorithm name must not be empty", func() {
+		MustRegisterHashAlgorithm("", sha512.New384)
 	})
-	assert.PanicsWithValue(t, "metadata: RegisterHashAlgorithm called with a nil function for sha224", func() {
-		RegisterHashAlgorithm("sha224", nil)
+	err = RegisterHashAlgorithm("sha224", nil)
+	assert.ErrorIs(t, err, &ErrValue{})
+	assert.EqualError(t, err, "value error: hash function for sha224 must not be nil")
+	assert.PanicsWithError(t, "value error: hash function for sha224 must not be nil", func() {
+		MustRegisterHashAlgorithm("sha224", nil)
 	})
 	_, err = TargetFile().FromBytes("abc.txt", data, "sha224")
 	assert.ErrorIs(t, err, &ErrValue{})
 	assert.ErrorContains(t, err, "unsupported hashing algorithm - sha224")
+
+	// MustRegisterHashAlgorithm registers algorithms like RegisterHashAlgorithm
+	assert.NotPanics(t, func() {
+		MustRegisterHashAlgorithm("sha224", sha256.New224)
+	})
+	sha224Sum := sha256.Sum224(data)
+	targetFile, err = TargetFile().FromBytes("abc.txt", data, "sha224")
+	assert.NoError(t, err)
+	assert.Equal(t, Hashes{"sha224": sha224Sum[:]}, targetFile.Hashes)
+	assert.NoError(t, targetFile.VerifyLengthHashes(data))
 }
 
 func TestIsDelegatedRole(t *testing.T) {
