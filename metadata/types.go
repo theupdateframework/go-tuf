@@ -25,6 +25,10 @@ import (
 // Generic type constraint
 type Roles interface {
 	RootType | SnapshotType | TimestampType | TargetsType
+	// checkBadFields returns an error if this metadata type has invalid field
+	// data. This is called by (*Metadata[T]).FromBytes but *not* by
+	// UnmarshalJSON.
+	checkBadFields() error
 }
 
 // Define version of the TUF specification

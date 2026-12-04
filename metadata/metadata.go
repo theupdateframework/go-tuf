@@ -28,6 +28,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -1030,6 +1031,125 @@ func verifyHashes(data []byte, hashes Hashes) error {
 	return nil
 }
 
+// rejectNilMapValues returns an error if the given map is nil or any value in
+// the map is nil, to avoid later nil dereferences.
+func rejectNilMapValues[T any](field string, values map[string]*T) error {
+	if values == nil {
+		return fmt.Errorf("%s must not be null", field)
+	}
+	for name, value := range values {
+		if value == nil {
+			return fmt.Errorf("%s entry %q is null", field, name)
+		}
+	}
+	return nil
+}
+
+// rejectMissingMapKey returns an error if the map is nil, the given key is
+// missing, or the key value is nil.
+func rejectMissingMapKey[T any](field string, values map[string]*T, key string) error {
+	missingErr := fmt.Errorf("%s is missing required %q entry", field, key)
+	if values == nil {
+		return fmt.Errorf("%w (%s is null)", missingErr, field)
+	}
+	if values[key] == nil {
+		return missingErr
+	}
+	return nil
+}
+
+// checkSignedCommon validates the spec_version and version fields that every
+// top-level metadata type carries.
+func checkSignedCommon(specVersion string, version int64) error {
+	if err := checkSpecVersion(specVersion); err != nil {
+		return err
+	}
+	if version < 1 {
+		return &ErrValue{Msg: fmt.Sprintf("version must be > 0, got %d", version)}
+	}
+	return nil
+}
+
+// checkSpecVersion verifies that specVersion is a version of the TUF
+// specification this package supports. It must be MAJOR.MINOR.PATCH, or the
+// legacy MAJOR.MINOR, with each part made of ASCII digits, and its major
+// version must be the one of SPECIFICATION_VERSION. The minor and patch
+// versions are not compared, since they do not change the metadata format
+// incompatibly.
+func checkSpecVersion(specVersion string) error {
+	parts := strings.SplitN(specVersion, ".", 4)
+	if len(parts) != 2 && len(parts) != 3 {
+		return &ErrValue{Msg: fmt.Sprintf("failed to parse spec_version %q", specVersion)}
+	}
+	for _, part := range parts {
+		if part == "" || strings.Trim(part, "0123456789") != "" {
+			return &ErrValue{Msg: fmt.Sprintf("failed to parse spec_version %q", specVersion)}
+		}
+	}
+	supportedMajor, _, _ := strings.Cut(SPECIFICATION_VERSION, ".")
+	if parts[0] != supportedMajor {
+		return &ErrValue{Msg: fmt.Sprintf("unsupported spec_version %q, expected major version %s", specVersion, supportedMajor)}
+	}
+	return nil
+}
+
+// checkTopLevelRoles verifies that roles specifies every top-level role.
+// Roles other than the top-level ones are allowed, e.g. the optional mirrors
+// role.
+func checkTopLevelRoles(roles map[string]*Role) error {
+	for _, name := range TOP_LEVEL_ROLE_NAMES {
+		if roles[name] == nil {
+			return &ErrValue{Msg: fmt.Sprintf("roles is missing required top-level role %q", name)}
+		}
+	}
+	return nil
+}
+
+// checkUniqueRoleNames verifies that the delegated role names are unique.
+func checkUniqueRoleNames(roles []DelegatedRole) error {
+	names := make(map[string]struct{}, len(roles))
+	for _, role := range roles {
+		if _, ok := names[role.Name]; ok {
+			return &ErrValue{Msg: fmt.Sprintf("duplicate delegated role name %q", role.Name)}
+		}
+		names[role.Name] = struct{}{}
+	}
+	return nil
+}
+
+func (s RootType) checkBadFields() error {
+	return errors.Join(
+		checkSignedCommon(s.SpecVersion, s.Version),
+		rejectNilMapValues("keys", s.Keys),
+		rejectNilMapValues("roles", s.Roles),
+		checkTopLevelRoles(s.Roles))
+}
+
+func (s SnapshotType) checkBadFields() error {
+	return errors.Join(
+		checkSignedCommon(s.SpecVersion, s.Version),
+		rejectNilMapValues("meta", s.Meta))
+}
+
+func (s TargetsType) checkBadFields() error {
+	err := errors.Join(
+		checkSignedCommon(s.SpecVersion, s.Version),
+		rejectNilMapValues("targets", s.Targets))
+	if d := s.Delegations; d != nil {
+		err = errors.Join(err,
+			rejectNilMapValues("delegation keys", d.Keys),
+			checkUniqueRoleNames(d.Roles))
+	}
+	return err
+}
+
+func (s TimestampType) checkBadFields() error {
+	return errors.Join(
+		checkSignedCommon(s.SpecVersion, s.Version),
+		rejectNilMapValues("meta", s.Meta),
+		rejectMissingMapKey("meta", s.Meta, SNAPSHOT+".json"))
+}
+
 // fromBytes return a *Metadata[T] object from bytes and verifies
 // that the data corresponds to the caller struct type
 func fromBytes[T Roles](data []byte) (*Metadata[T], error) {
@@ -1040,6 +1160,10 @@ func fromBytes[T Roles](data []byte) (*Metadata[T], error) {
 	}
 	// if all is okay, unmarshal meta to the desired Metadata[T] type
 	if err := json.Unmarshal(data, meta); err != nil {
+		return nil, &ErrDeserialization{Err: err}
+	}
+	// Make sure obviously bad data is not accepted.
+	if err := meta.Signed.checkBadFields(); err != nil {
 		return nil, &ErrDeserialization{Err: err}
 	}
 	// Make sure signature key IDs are unique

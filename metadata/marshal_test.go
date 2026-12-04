@@ -177,6 +177,13 @@ func TestMarshalEdgeCases(t *testing.T) {
 			input:    Key{Type: "", Scheme: "", Value: KeyVal{PublicKey: ""}},
 			wantJSON: `{"keytype":"","scheme":"","keyval":{"public":""}}`,
 		},
+		{
+			// A nil keys map serialises as null and round-trips through
+			// JSON; it is FromBytes that refuses it.
+			name:     "Nil map in Delegations",
+			input:    Delegations{Keys: nil},
+			wantJSON: `{"keys":null}`,
+		},
 	}
 
 	for _, tt := range tests {
@@ -184,17 +191,6 @@ func TestMarshalEdgeCases(t *testing.T) {
 			assertMarshalRoundTrip(t, tt.input, tt.wantJSON)
 		})
 	}
-
-	// A nil keys map serialises as null, which the decoder refuses, so this
-	// value cannot round-trip.
-	t.Run("Nil map in Delegations", func(t *testing.T) {
-		encoded, err := json.Marshal(Delegations{Keys: nil})
-		require.NoError(t, err)
-		assert.JSONEq(t, `{"keys":null}`, string(encoded))
-
-		var decoded Delegations
-		assert.ErrorContains(t, json.Unmarshal(encoded, &decoded), "delegation keys must not be null")
-	})
 }
 
 func TestUnmarshalErrorCases(t *testing.T) {
@@ -214,7 +210,7 @@ func TestUnmarshalErrorCases(t *testing.T) {
 			name:       "Missing required fields",
 			targetType: "RootType",
 			jsonData:   "{}",
-			wantErr:    true, // Required maps must not be missing or null.
+			wantErr:    false, // Fields are validated by FromBytes, not here.
 		},
 		{
 			name:       "Wrong type for numeric field",
