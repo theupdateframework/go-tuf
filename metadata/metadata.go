@@ -29,7 +29,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"hash"
 	"io"
 	"math"
 	"os"
@@ -606,10 +605,10 @@ func (t *TargetFiles) FromFile(localPath string, hashes ...string) (*TargetFiles
 	return t.FromBytes(localPath, data, hashes...)
 }
 
-// FromBytes generate TargetFiles from bytes
+// FromBytes generate TargetFiles from bytes. hashes lists the names of the
+// hash algorithms to use (see RegisterHashAlgorithm) and defaults to "sha256"
 func (t *TargetFiles) FromBytes(localPath string, data []byte, hashes ...string) (*TargetFiles, error) {
 	log.Info("Generating target file from bytes", "path", localPath)
-	var hasher hash.Hash
 	targetFile := &TargetFiles{
 		Hashes: map[string]HexBytes{},
 	}
@@ -624,12 +623,8 @@ func (t *TargetFiles) FromBytes(localPath string, data []byte, hashes ...string)
 	}
 	targetFile.Length = len
 	for _, v := range hashes {
-		switch v {
-		case "sha256":
-			hasher = sha256.New()
-		case "sha512":
-			hasher = sha512.New()
-		default:
+		hasher := newHasher(v)
+		if hasher == nil {
 			return nil, &ErrValue{Msg: fmt.Sprintf("failed generating TargetFile - unsupported hashing algorithm - %s", v)}
 		}
 		_, err := hasher.Write(data)
@@ -1012,14 +1007,9 @@ func verifyLength(data []byte, length int64) error {
 
 // verifyHashes verifies if the hash of the passed data corresponds to it
 func verifyHashes(data []byte, hashes Hashes) error {
-	var hasher hash.Hash
 	for k, v := range hashes {
-		switch k {
-		case "sha256":
-			hasher = sha256.New()
-		case "sha512":
-			hasher = sha512.New()
-		default:
+		hasher := newHasher(k)
+		if hasher == nil {
 			return &ErrLengthOrHashMismatch{Msg: fmt.Sprintf("hash verification failed - unknown hashing algorithm - %s", k)}
 		}
 		hasher.Write(data)
