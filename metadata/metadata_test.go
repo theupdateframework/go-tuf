@@ -1582,6 +1582,54 @@ func TestVerifyDelegateDuplicatePublicKeyRSA(t *testing.T) {
 	assertDuplicatePublicKeyCountsOnce(t, keyA, keyB, targets, sigBytes)
 }
 
+func TestVerifyDelegateRSAPSSSchemes(t *testing.T) {
+	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	assert.NoError(t, err)
+
+	tests := []struct {
+		name     string
+		scheme   string
+		signHash crypto.Hash
+		verifies bool
+	}{
+		{name: "sha256", scheme: "rsassa-pss-sha256", signHash: crypto.SHA256, verifies: true},
+		{name: "sha384", scheme: "rsassa-pss-sha384", signHash: crypto.SHA384, verifies: true},
+		{name: "sha512", scheme: "rsassa-pss-sha512", signHash: crypto.SHA512, verifies: true},
+		{name: "sha384 scheme, sha256 signature", scheme: "rsassa-pss-sha384", signHash: crypto.SHA256, verifies: false},
+		{name: "sha512 scheme, sha384 signature", scheme: "rsassa-pss-sha512", signHash: crypto.SHA384, verifies: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := KeyFromPublicKey(&privKey.PublicKey)
+			assert.NoError(t, err)
+			key.Scheme = tc.scheme
+			keyID, err := key.ID()
+			assert.NoError(t, err)
+
+			targets := Targets(fixedExpire)
+			payload, err := cjson.EncodeCanonical(targets.Signed)
+			assert.NoError(t, err)
+			signer, err := signature.LoadRSAPSSSignerVerifier(privKey, tc.signHash, nil)
+			assert.NoError(t, err)
+			sigBytes, err := signer.SignMessage(bytes.NewReader(payload))
+			assert.NoError(t, err)
+			targets.Signatures = []Signature{{KeyID: keyID, Signature: sigBytes}}
+
+			root := Root(fixedExpire)
+			root.Signed.Keys[keyID] = key
+			root.Signed.Roles[TARGETS] = &Role{KeyIDs: []string{keyID}, Threshold: 1}
+
+			err = root.VerifyDelegate(TARGETS, targets)
+			if tc.verifies {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorIs(t, err, &ErrUnsignedMetadata{})
+			}
+		})
+	}
+}
+
 func assertDuplicatePublicKeyCountsOnce(t *testing.T, keyA, keyB *Key, targets *Metadata[TargetsType], sigBytes []byte) {
 	t.Helper()
 
