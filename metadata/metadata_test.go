@@ -3328,6 +3328,40 @@ func TestFromBytesMatchesFieldNamesExactly(t *testing.T) {
 	assert.Contains(t, root.Signed.Roles[ROOT].UnrecognizedFields, "KeyIDs")
 }
 
+func TestUnrecognizedIntegerSurvivesRoundTrip(t *testing.T) {
+	// Canonical JSON integers are not limited to what a float64 can hold, so an
+	// unrecognized field can carry one above 2^53, e.g. a nanosecond timestamp.
+	// It is part of the signed bytes and has to be kept exactly.
+	const big = "1765000000123456789"
+
+	root := Root(fixedExpire)
+	_, private, err := ed25519.GenerateKey(nil)
+	assert.NoError(t, err)
+	key, err := KeyFromPublicKey(private.Public())
+	assert.NoError(t, err)
+	assert.NoError(t, root.Signed.AddKey(key, ROOT))
+	root.Signed.UnrecognizedFields = map[string]any{"x-created-ns": json.Number(big)}
+	root.Signed.Roles[ROOT].UnrecognizedFields = map[string]any{"x-serials": []any{json.Number(big)}}
+	signer, err := signature.LoadSigner(private, crypto.Hash(0))
+	assert.NoError(t, err)
+	_, err = root.Sign(signer)
+	assert.NoError(t, err)
+	assert.NoError(t, root.VerifyDelegate(ROOT, root))
+
+	data, err := root.ToBytes(false)
+	assert.NoError(t, err)
+	assert.Contains(t, string(data), `"x-created-ns":`+big)
+
+	loaded, err := Root().FromBytes(data)
+	assert.NoError(t, err)
+	// the signature made over the original bytes still verifies
+	assert.NoError(t, loaded.VerifyDelegate(ROOT, loaded))
+	// and writing the metadata back out does not change it
+	written, err := loaded.ToBytes(false)
+	assert.NoError(t, err)
+	assert.Equal(t, string(data), string(written))
+}
+
 // reparseTopLevel writes one metadata file of each top-level type with the
 // given spec_version and version, and returns the error from reading each one
 // back, keyed by type.
@@ -3713,9 +3747,14 @@ func TestDecodeRawCustom(t *testing.T) {
 	require.NotNil(t, target.Custom)
 	assert.Equal(t, custom, string(*target.Custom))
 
-	// Extensions still use the public map[string]any representation.
-	_, err = Targets().FromBytes(bytes.Replace(data, []byte(`"custom"`), []byte(`"Custom"`), 1))
-	assert.ErrorIs(t, err, &ErrDeserialization{})
+	// Extensions still use the public map[string]any representation, with
+	// numbers kept as json.Number. Canonical JSON rejects this one later.
+	meta, err = Targets().FromBytes(bytes.Replace(data, []byte(`"custom"`), []byte(`"Custom"`), 1))
+	require.NoError(t, err)
+	extension := meta.Signed.Targets["a"].UnrecognizedFields
+	assert.Equal(t, map[string]any{"Custom": map[string]any{"n": json.Number("1e400")}}, extension)
+	_, err = cjson.EncodeCanonical(extension)
+	assert.Error(t, err)
 }
 
 func TestSignedExtensionsRoundTrip(t *testing.T) {
@@ -3730,7 +3769,7 @@ func TestSignedExtensionsRoundTrip(t *testing.T) {
 	require.NoError(t, root.Signed.AddKey(key, ROOT))
 	root.Signed.UnrecognizedFields = map[string]any{"Version": "extension"}
 	root.Signed.Roles[ROOT].UnrecognizedFields = map[string]any{
-		"KeyIDs": []any{nil, true, map[string]any{"n": float64(3)}},
+		"KeyIDs": []any{nil, true, map[string]any{"n": json.Number("3")}},
 	}
 	_, err = root.Sign(signer)
 	require.NoError(t, err)

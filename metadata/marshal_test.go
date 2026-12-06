@@ -449,12 +449,12 @@ func TestDecodeExistingMemberSemantics(t *testing.T) {
 	var role Role
 	require.NoError(t, json.Unmarshal([]byte(`{"threshold":1,"threshold":null,"x":{"a":1,"a":2}}`), &role))
 	assert.Equal(t, 1, role.Threshold)
-	assert.Equal(t, map[string]any{"a": float64(2)}, role.UnrecognizedFields["x"])
+	assert.Equal(t, map[string]any{"a": json.Number("2")}, role.UnrecognizedFields["x"])
 
 	// Filtering a case variant uses the last raw value of each exact name.
 	require.NoError(t, json.Unmarshal([]byte(`{"threshold":1,"threshold":null,"Threshold":2}`), &role))
 	assert.Zero(t, role.Threshold)
-	assert.Equal(t, float64(2), role.UnrecognizedFields["Threshold"])
+	assert.Equal(t, json.Number("2"), role.UnrecognizedFields["Threshold"])
 
 	var target TargetFiles
 	require.NoError(t, json.Unmarshal([]byte(`{"custom":{"x":1,"x":2}}`), &target))
