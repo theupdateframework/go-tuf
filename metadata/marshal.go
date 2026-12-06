@@ -18,6 +18,7 @@
 package metadata
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -61,6 +62,21 @@ func unmarshalExact(data []byte, v any) error {
 	return json.Unmarshal(data, v)
 }
 
+// unmarshalFields decodes a JSON object into a map from which the unrecognized
+// fields are taken. Numbers are kept as json.Number rather than float64, which
+// cannot hold every integer above 2^53: an unrecognized field is written back
+// out when the metadata is serialized, and is part of the bytes a signature
+// is verified against, so its value must not change.
+func unmarshalFields(data []byte) (map[string]any, error) {
+	var fields map[string]any
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(&fields); err != nil {
+		return nil, err
+	}
+	return fields, nil
+}
+
 func (signed RootType) MarshalJSON() ([]byte, error) {
 	dict := map[string]any{}
 	if len(signed.UnrecognizedFields) != 0 {
@@ -84,8 +100,8 @@ func (signed *RootType) UnmarshalJSON(data []byte) error {
 	}
 	*signed = RootType(s)
 
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
+	dict, err := unmarshalFields(data)
+	if err != nil {
 		return err
 	}
 	delete(dict, "_type")
@@ -120,8 +136,8 @@ func (signed *SnapshotType) UnmarshalJSON(data []byte) error {
 	}
 	*signed = SnapshotType(s)
 
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
+	dict, err := unmarshalFields(data)
+	if err != nil {
 		return err
 	}
 	delete(dict, "_type")
@@ -154,8 +170,8 @@ func (signed *TimestampType) UnmarshalJSON(data []byte) error {
 	}
 	*signed = TimestampType(s)
 
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
+	dict, err := unmarshalFields(data)
+	if err != nil {
 		return err
 	}
 	delete(dict, "_type")
@@ -198,8 +214,8 @@ func (signed *TargetsType) UnmarshalJSON(data []byte) error {
 		}
 	}
 
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
+	dict, err := unmarshalFields(data)
+	if err != nil {
 		return err
 	}
 	delete(dict, "_type")
@@ -236,8 +252,8 @@ func (signed *MetaFiles) UnmarshalJSON(data []byte) error {
 	}
 	*signed = MetaFiles(s)
 
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
+	dict, err := unmarshalFields(data)
+	if err != nil {
 		return err
 	}
 	delete(dict, "length")
@@ -268,8 +284,8 @@ func (signed *TargetFiles) UnmarshalJSON(data []byte) error {
 	}
 	*signed = TargetFiles(s)
 
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
+	dict, err := unmarshalFields(data)
+	if err != nil {
 		return err
 	}
 	delete(dict, "length")
@@ -299,8 +315,8 @@ func (key *Key) UnmarshalJSON(data []byte) error {
 	// nolint
 	*key = Key(a)
 
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
+	dict, err := unmarshalFields(data)
+	if err != nil {
 		return err
 	}
 	delete(dict, "keytype")
@@ -324,8 +340,8 @@ func (meta Metadata[T]) MarshalJSON() ([]byte, error) {
 // Call [Metadata.Validate] before using the decoded metadata.
 func (meta *Metadata[T]) UnmarshalJSON(data []byte) error {
 	tmp := any(new(T))
-	var m map[string]any
-	if err := json.Unmarshal(data, &m); err != nil {
+	m, err := unmarshalFields(data)
+	if err != nil {
 		return err
 	}
 	switch tmp.(type) {
@@ -400,8 +416,8 @@ func (s *Signature) UnmarshalJSON(data []byte) error {
 	}
 	*s = Signature(a)
 
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
+	dict, err := unmarshalFields(data)
+	if err != nil {
 		return err
 	}
 	delete(dict, "keyid")
@@ -427,8 +443,8 @@ func (kv *KeyVal) UnmarshalJSON(data []byte) error {
 	}
 	*kv = KeyVal(a)
 
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
+	dict, err := unmarshalFields(data)
+	if err != nil {
 		return err
 	}
 	delete(dict, "public")
@@ -454,8 +470,8 @@ func (role *Role) UnmarshalJSON(data []byte) error {
 	}
 	*role = Role(a)
 
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
+	dict, err := unmarshalFields(data)
+	if err != nil {
 		return err
 	}
 	delete(dict, "keyids")
@@ -487,8 +503,8 @@ func (d *Delegations) UnmarshalJSON(data []byte) error {
 	}
 	*d = Delegations(a)
 
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
+	dict, err := unmarshalFields(data)
+	if err != nil {
 		return err
 	}
 	delete(dict, "keys")
@@ -527,8 +543,8 @@ func (role *DelegatedRole) UnmarshalJSON(data []byte) error {
 	}
 	*role = DelegatedRole(a)
 
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
+	dict, err := unmarshalFields(data)
+	if err != nil {
 		return err
 	}
 	delete(dict, "name")
@@ -561,8 +577,8 @@ func (role *SuccinctRoles) UnmarshalJSON(data []byte) error {
 	}
 	*role = SuccinctRoles(a)
 
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
+	dict, err := unmarshalFields(data)
+	if err != nil {
 		return err
 	}
 	delete(dict, "keyids")
