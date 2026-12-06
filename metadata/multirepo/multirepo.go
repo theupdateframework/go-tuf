@@ -51,6 +51,10 @@ var ErrMissingRepoURL = errors.New("repository has no URL configured")
 // repository that is not declared in the top-level repositories object.
 var ErrUnknownMappingRepo = errors.New("mapping references an unknown repository")
 
+// ErrInvalidMappingThreshold is returned when a mapping in the map file has a
+// threshold less than 1.
+var ErrInvalidMappingThreshold = errors.New("mapping threshold must be at least 1")
+
 // ErrMissingTrustedRoot is returned when a repository listed in the map file
 // has no corresponding trusted root metadata provided.
 var ErrMissingTrustedRoot = errors.New("no trusted root metadata provided for repository")
@@ -311,7 +315,10 @@ func (client *MultiRepoClient) GetTargetInfo(targetPath string) (*metadata.Targe
 func (client *MultiRepoClient) searchTargetInfo(targetPath string, skip map[string]bool) (*metadata.TargetFiles, []string, error) {
 	terminated := false
 	// loop through each mapping
-	for _, eachMap := range client.Config.RepoMap.Mapping {
+	for i, eachMap := range client.Config.RepoMap.Mapping {
+		if err := validateMapping(i, eachMap); err != nil {
+			return nil, nil, err
+		}
 		// loop through each path for this mapping
 		for _, pathPattern := range eachMap.Paths {
 			// check if the targetPath matches each path mapping
@@ -331,8 +338,12 @@ func (client *MultiRepoClient) searchTargetInfo(targetPath string, skip map[stri
 						if skip[repoName] {
 							continue
 						}
+						repoClient, ok := client.TUFClients[repoName]
+						if !ok || repoClient == nil {
+							return nil, nil, fmt.Errorf("mapping at index %d: %w - %s", i, ErrUnknownMappingRepo, repoName)
+						}
 						// get target info from that repository
-						newTargetInfo, err := client.TUFClients[repoName].GetTargetInfo(targetPath)
+						newTargetInfo, err := repoClient.GetTargetInfo(targetPath)
 						if err != nil {
 							// failed to get target info for the given target
 							// there's probably no such target
@@ -341,22 +352,18 @@ func (client *MultiRepoClient) searchTargetInfo(targetPath string, skip map[stri
 						}
 						found := false
 						// loop through all target infos we found so far
-						for i, target := range matchedTargetGroups {
+						for j, target := range matchedTargetGroups {
 							// see if we already have found one like that
 							if target.targetInfo.Equal(*newTargetInfo) {
 								found = true
 								// if so, update its repository list
-								if slices.Contains(target.repositories, repoName) {
-									// we have a duplicate repository listed in the mapping
-									// decide if we should error out here
-									// nevertheless we won't take it into account when we calculate the threshold
-								} else {
+								if !slices.Contains(target.repositories, repoName) {
 									// a new repository vouched for this target
-									matchedTargetGroups[i].repositories = append(target.repositories, repoName)
+									matchedTargetGroups[j].repositories = append(matchedTargetGroups[j].repositories, repoName)
 								}
 							}
 						}
-						// this target as not part of the list so far, so we should add it
+						// this target was not part of the list so far, so we should add it
 						if !found {
 							matchedTargetGroups = append(matchedTargetGroups, targetMatch{
 								targetInfo:   newTargetInfo,
@@ -387,13 +394,11 @@ func (client *MultiRepoClient) searchTargetInfo(targetPath string, skip map[stri
 					if result != nil {
 						return result.targetInfo, result.repositories, nil
 					}
-					// if we are here, we haven't found enough target infos to match the threshold number
-					// for this mapping
-					if eachMap.Terminating {
-						// stop the search if this was a terminating map
-						terminated = eachMap.Terminating
-						break
-					}
+					// Once a pattern in this mapping matched, the mapping has been consulted
+					// once (TAP 4 steps 1 & 4): stop if terminating, or move on to the next
+					// mapping rather than re-consulting this mapping on additional matching globs.
+					terminated = eachMap.Terminating
+					break
 				}
 			}
 			// no match, continue looking at the next path pattern from this mapping
@@ -498,8 +503,8 @@ func validateRepoMap(repoMap *MultiRepoMapType) error {
 	// every repository named in a mapping must have a corresponding TUF client,
 	// otherwise GetTargetInfo would dereference a nil client during target lookup
 	for i, eachMap := range repoMap.Mapping {
-		if eachMap == nil {
-			return fmt.Errorf("mapping at index %d is null", i)
+		if err := validateMapping(i, eachMap); err != nil {
+			return err
 		}
 		for _, repoName := range eachMap.Repositories {
 			if _, ok := repoMap.Repositories[repoName]; !ok {
@@ -508,6 +513,16 @@ func validateRepoMap(repoMap *MultiRepoMapType) error {
 		}
 	}
 
+	return nil
+}
+
+func validateMapping(index int, m *Mapping) error {
+	if m == nil {
+		return fmt.Errorf("mapping at index %d is null", index)
+	}
+	if m.Threshold < 1 {
+		return fmt.Errorf("mapping at index %d: %w (got %d)", index, ErrInvalidMappingThreshold, m.Threshold)
+	}
 	return nil
 }
 
