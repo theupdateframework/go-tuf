@@ -43,6 +43,7 @@ import (
 	"github.com/sigstore/sigstore/pkg/cryptoutils"
 	"github.com/sigstore/sigstore/pkg/signature"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/theupdateframework/go-tuf/v2/internal/testutils"
 	"github.com/theupdateframework/go-tuf/v2/internal/testutils/helpers"
 	"github.com/theupdateframework/go-tuf/v2/internal/testutils/rsapss"
@@ -797,17 +798,15 @@ func TestDelegatedRoleRejectsPathsWithPathHashPrefixes(t *testing.T) {
 			roleJSON := fmt.Sprintf(role, tt.fields)
 
 			var parsed DelegatedRole
-			roleErr := json.Unmarshal([]byte(roleJSON), &parsed)
+			require.NoError(t, json.Unmarshal([]byte(roleJSON), &parsed))
 			// The same role inside targets metadata, as a client receives it.
 			_, targetsErr := Targets().FromBytes(fmt.Appendf(nil, targets, roleJSON))
 
-			for _, err := range []error{roleErr, targetsErr} {
-				if !tt.wantErr {
-					assert.NoError(t, err)
-					continue
-				}
-				assert.ErrorIs(t, err, &ErrValue{})
-				assert.ErrorContains(t, err, `not allowed to have both "paths" and "path_hash_prefixes" present`)
+			if tt.wantErr {
+				assert.ErrorIs(t, targetsErr, &ErrValue{})
+				assert.ErrorContains(t, targetsErr, `not allowed to have both "paths" and "path_hash_prefixes" present`)
+			} else {
+				assert.NoError(t, targetsErr)
 			}
 		})
 	}
@@ -1663,30 +1662,6 @@ func TestVerifyLengthHashesMetaFiles(t *testing.T) {
 	incorrectData := []byte("another data")
 	err = metaFile.VerifyLengthHashes(incorrectData)
 	assert.Error(t, err, "length/hash verification error: length verification failed - expected 0, got 9")
-}
-
-func TestTargetFilesEmptyHashesRejected(t *testing.T) {
-	// Per TUF spec, hashes are mandatory for target files.
-	// Targets metadata with empty hashes should be rejected at parse time.
-	targetsJSON := []byte(`{
-		"signatures": [],
-		"signed": {
-			"_type": "targets",
-			"expires": "2030-08-15T14:30:45Z",
-			"spec_version": "1.0.31",
-			"targets": {
-				"test.txt": {
-					"hashes": {},
-					"length": 100
-				}
-			},
-			"version": 1
-		}
-	}`)
-
-	_, err := Targets().FromBytes(targetsJSON)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "hashes must not be empty")
 }
 
 func TestToPublicKeyEd25519InvalidLength(t *testing.T) {
@@ -3124,20 +3099,28 @@ func TestSuccinctRolesBitLengthValidation(t *testing.T) {
 			}`, tt.bitLength)
 
 			var role SuccinctRoles
-			err := json.Unmarshal([]byte(jsonData), &role)
-
+			require.NoError(t, json.Unmarshal([]byte(jsonData), &role))
+			assert.Equal(t, tt.bitLength, role.BitLength)
+			targets := Targets()
+			targets.Signed.Delegations = &Delegations{Keys: map[string]*Key{}, SuccinctRoles: &role}
+			err := targets.Validate()
 			if tt.wantErr {
-				assert.Error(t, err)
-				assert.Contains(t, err.Error(), "invalid bit_length")
+				assert.ErrorContains(t, err, "invalid bit_length")
+				assert.Empty(t, role.GetRolesForTarget("example"))
+				assert.Empty(t, role.GetRoles())
 			} else {
 				assert.NoError(t, err)
-				assert.Equal(t, tt.bitLength, role.BitLength)
 			}
 		})
 	}
 }
 
 func TestFromBytesRejectsNullMapValues(t *testing.T) {
+	// With every required top-level role present, the null under test is the
+	// only thing wrong with a root payload.
+	const role = `{"keyids":[],"threshold":1}`
+	const topLevelRoles = `"root":` + role + `,"snapshot":` + role + `,"targets":` + role + `,"timestamp":` + role
+
 	testCases := []struct {
 		name        string
 		input       string
@@ -3151,11 +3134,31 @@ func TestFromBytesRejectsNullMapValues(t *testing.T) {
 				_, err := Root().FromBytes(data)
 				return err
 			},
+			expectedErr: `keys entry "keyid" is null` + "\n" +
+				`value error: roles is missing required top-level role "root"`,
+		},
+		{
+			name:  "root key with top-level roles",
+			input: `{"signed":{"_type":"root","spec_version":"1.0.31","version":1,"keys":{"keyid":null},"roles":{` + topLevelRoles + `}}}`,
+			parse: func(data []byte) error {
+				_, err := Root().FromBytes(data)
+				return err
+			},
 			expectedErr: `keys entry "keyid" is null`,
 		},
 		{
 			name:  "root keys map",
 			input: `{"signed":{"_type":"root","spec_version":"1.0.31","version":1,"keys":null,"roles":{}}}`,
+			parse: func(data []byte) error {
+				_, err := Root().FromBytes(data)
+				return err
+			},
+			expectedErr: `keys must not be null` + "\n" +
+				`value error: roles is missing required top-level role "root"`,
+		},
+		{
+			name:  "root keys map with top-level roles",
+			input: `{"signed":{"_type":"root","spec_version":"1.0.31","version":1,"keys":null,"roles":{` + topLevelRoles + `}}}`,
 			parse: func(data []byte) error {
 				_, err := Root().FromBytes(data)
 				return err
@@ -3169,7 +3172,28 @@ func TestFromBytesRejectsNullMapValues(t *testing.T) {
 				_, err := Root().FromBytes(data)
 				return err
 			},
-			expectedErr: `roles entry "root" is null`,
+			expectedErr: `roles entry "root" is null` + "\n" +
+				`value error: roles is missing required top-level role "root"`,
+		},
+		{
+			name:  "root additional role",
+			input: `{"signed":{"_type":"root","spec_version":"1.0.31","version":1,"keys":{},"roles":{` + topLevelRoles + `,"mirrors":null}}}`,
+			parse: func(data []byte) error {
+				_, err := Root().FromBytes(data)
+				return err
+			},
+			expectedErr: `roles entry "mirrors" is null`,
+		},
+		{
+			name:  "root missing maps",
+			input: `{"signed":{"_type":"root","spec_version":"1.0.31","version":1}}`,
+			parse: func(data []byte) error {
+				_, err := Root().FromBytes(data)
+				return err
+			},
+			expectedErr: `keys must not be null` + "\n" +
+				`roles must not be null` + "\n" +
+				`value error: roles is missing required top-level role "root"`,
 		},
 		{
 			name:  "snapshot meta",
@@ -3187,7 +3211,27 @@ func TestFromBytesRejectsNullMapValues(t *testing.T) {
 				_, err := Timestamp().FromBytes(data)
 				return err
 			},
-			expectedErr: `meta entry "snapshot.json" is null`,
+			expectedErr: `meta entry "snapshot.json" is null` + "\n" +
+				`meta is missing required "snapshot.json" entry`,
+		},
+		{
+			name:  "timestamp additional meta",
+			input: `{"signed":{"_type":"timestamp","spec_version":"1.0.31","version":1,"meta":{"snapshot.json":{"version":1},"other.json":null}}}`,
+			parse: func(data []byte) error {
+				_, err := Timestamp().FromBytes(data)
+				return err
+			},
+			expectedErr: `meta entry "other.json" is null`,
+		},
+		{
+			name:  "timestamp meta map",
+			input: `{"signed":{"_type":"timestamp","spec_version":"1.0.31","version":1,"meta":null}}`,
+			parse: func(data []byte) error {
+				_, err := Timestamp().FromBytes(data)
+				return err
+			},
+			expectedErr: `meta must not be null` + "\n" +
+				`meta is missing required "snapshot.json" entry (meta is null)`,
 		},
 		{
 			name:  "timestamp missing snapshot meta",
@@ -3224,6 +3268,15 @@ func TestFromBytesRejectsNullMapValues(t *testing.T) {
 				return err
 			},
 			expectedErr: `delegation keys entry "keyid" is null`,
+		},
+		{
+			name:  "delegation keys map",
+			input: `{"signed":{"_type":"targets","spec_version":"1.0.31","version":1,"targets":{},"delegations":{"keys":null}}}`,
+			parse: func(data []byte) error {
+				_, err := Targets().FromBytes(data)
+				return err
+			},
+			expectedErr: `delegation keys must not be null`,
 		},
 	}
 
@@ -3553,19 +3606,76 @@ func TestDelegationsRejectDuplicateRoleNames(t *testing.T) {
 			delegationsJSON, err := json.Marshal(delegations)
 			assert.NoError(t, err)
 			var parsed Delegations
-			delegationsErr := json.Unmarshal(delegationsJSON, &parsed)
+			require.NoError(t, json.Unmarshal(delegationsJSON, &parsed))
 			// The same delegations inside targets metadata, as a client receives them.
 			data, err := targets.ToBytes(false)
 			assert.NoError(t, err)
 			_, targetsErr := Targets().FromBytes(data)
 
-			for _, err := range []error{delegationsErr, targetsErr} {
-				if tt.wantErr == "" {
-					assert.NoError(t, err)
-					continue
-				}
-				assert.ErrorIs(t, err, &ErrValue{})
-				assert.ErrorContains(t, err, tt.wantErr)
+			if tt.wantErr == "" {
+				assert.NoError(t, targetsErr)
+			} else {
+				assert.ErrorIs(t, targetsErr, &ErrValue{})
+				assert.ErrorContains(t, targetsErr, tt.wantErr)
+			}
+		})
+	}
+}
+
+// A consumer can constrain its own helpers to a subset of the public Roles union.
+func decodeForValidation[T RootType | TargetsType](t *testing.T, data []byte) *Metadata[T] {
+	t.Helper()
+	var decoded Metadata[T]
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	return &decoded
+}
+
+func TestValidateTargetHashes(t *testing.T) {
+	const document = `{"signed":{"_type":"targets","spec_version":"1.0","version":1,
+		"targets":{"example":{%s"length":10,"x-extra":"value"}}},"signatures":[]}`
+	for name, field := range map[string]string{"empty": `"hashes":{},`, "null": `"hashes":null,`, "missing": ""} {
+		t.Run(name, func(t *testing.T) {
+			data := fmt.Appendf(nil, document, field)
+			decoded := decodeForValidation[TargetsType](t, data)
+			assert.Equal(t, "value", decoded.Signed.Targets["example"].UnrecognizedFields["x-extra"])
+			assert.ErrorIs(t, decoded.Validate(), &ErrLengthOrHashMismatch{})
+
+			targets := Targets()
+			_, err := targets.FromBytes(data)
+			assert.ErrorIs(t, err, &ErrDeserialization{})
+			assert.ErrorIs(t, err, &ErrLengthOrHashMismatch{})
+			path := filepath.Join(t.TempDir(), "targets.json")
+			require.NoError(t, os.WriteFile(path, data, 0600))
+			_, err = targets.FromFile(path)
+			assert.ErrorIs(t, err, &ErrDeserialization{})
+			assert.ErrorIs(t, err, &ErrLengthOrHashMismatch{})
+			assert.Empty(t, targets.Signed.Targets)
+		})
+	}
+}
+
+func TestValidateAfterUnmarshal(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		change  func(*Metadata[RootType])
+		wantErr string
+	}{
+		{"valid root", func(*Metadata[RootType]) {}, ""},
+		{"mismatched type", func(m *Metadata[RootType]) { m.Signed.Type = TARGETS }, "expected metadata type root"},
+		{"unsupported spec", func(m *Metadata[RootType]) { m.Signed.SpecVersion = "2.0" }, "unsupported spec_version"},
+		{"missing role", func(m *Metadata[RootType]) { delete(m.Signed.Roles, TIMESTAMP) }, "missing required top-level role"},
+		{"duplicate signatures", func(m *Metadata[RootType]) { m.Signatures = []Signature{{KeyID: "a"}, {KeyID: "a"}} }, "multiple signatures"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := Root()
+			tc.change(root)
+			data, err := root.ToBytes(false)
+			require.NoError(t, err)
+			err = decodeForValidation[RootType](t, data).Validate()
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				assert.ErrorContains(t, err, tc.wantErr)
 			}
 		})
 	}

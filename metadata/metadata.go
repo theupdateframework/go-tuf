@@ -28,6 +28,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -168,7 +169,7 @@ func MetaFile(version int64) *MetaFiles {
 	}
 }
 
-// FromFile load metadata from file
+// FromFile decodes metadata from a file and calls [Metadata.Validate].
 func (meta *Metadata[T]) FromFile(name string) (*Metadata[T], error) {
 	data, err := os.ReadFile(name)
 	if err != nil {
@@ -183,7 +184,7 @@ func (meta *Metadata[T]) FromFile(name string) (*Metadata[T], error) {
 	return meta, nil
 }
 
-// FromBytes deserialize metadata from bytes
+// FromBytes decodes metadata from bytes and calls [Metadata.Validate].
 func (meta *Metadata[T]) FromBytes(data []byte) (*Metadata[T], error) {
 	m, err := fromBytes[T](data)
 	if err != nil {
@@ -192,6 +193,24 @@ func (meta *Metadata[T]) FromBytes(data []byte) (*Metadata[T], error) {
 	*meta = *m
 	log.Info("Loaded metadata from bytes")
 	return meta, nil
+}
+
+// Validate checks the decoded role type, metadata fields and signature key ID
+// uniqueness. Call it after [json.Unmarshal] and before using the metadata.
+// [Metadata.FromBytes] and [Metadata.FromFile] call it automatically.
+// Authenticating metadata also requires signature and update workflow checks.
+func (meta *Metadata[T]) Validate() error {
+	if meta == nil {
+		return &ErrValue{Msg: "metadata must not be nil"}
+	}
+	signed, ok := any(&meta.Signed).(interface{ validate() error })
+	if !ok {
+		return &ErrValue{Msg: "unrecognized metadata type"}
+	}
+	if err := signed.validate(); err != nil {
+		return err
+	}
+	return checkUniqueSignatures(meta.Signatures)
 }
 
 // ToBytes serialize metadata to bytes
@@ -732,11 +751,18 @@ func (role *Delegations) GetRolesForTarget(targetFilepath string) []RoleResult {
 	return res
 }
 
+func (role *SuccinctRoles) validBitLength() bool {
+	return role.BitLength >= 1 && role.BitLength <= 32
+}
+
 // GetRolesForTarget calculate the name of the delegated role responsible for "targetFilepath".
 // The target at path "targetFilepath" is assigned to a bin by casting
 // the left-most "BitLength" of bits of the file path hash digest to
 // int, using it as bin index between 0 and “2**BitLength-1”.
 func (role *SuccinctRoles) GetRolesForTarget(targetFilepath string) []RoleResult {
+	if !role.validBitLength() {
+		return nil
+	}
 	// calculate the suffixLen value based on the total number of bins in
 	// hex. If bit_length = 10 then numberOfBins = 1024 or bin names will
 	// have a suffix between "000" and "3ff" in hex and suffixLen will be 3
@@ -774,6 +800,9 @@ func (role *SuccinctRoles) GetRoles() []string {
 }
 
 func (role *SuccinctRoles) GetSuffixLen() (int, int) {
+	if !role.validBitLength() {
+		return 0, 0
+	}
 	numberOfBins := int(math.Pow(2, float64(role.BitLength)))
 	return len(strconv.FormatInt(int64(numberOfBins-1), 16)), numberOfBins
 }
@@ -1030,20 +1059,158 @@ func verifyHashes(data []byte, hashes Hashes) error {
 	return nil
 }
 
-// fromBytes return a *Metadata[T] object from bytes and verifies
-// that the data corresponds to the caller struct type
+// rejectNilMapValues returns an error if the given map is nil or any value in
+// the map is nil, to avoid later nil dereferences.
+func rejectNilMapValues[T any](field string, values map[string]*T) error {
+	if values == nil {
+		return fmt.Errorf("%s must not be null", field)
+	}
+	for name, value := range values {
+		if value == nil {
+			return fmt.Errorf("%s entry %q is null", field, name)
+		}
+	}
+	return nil
+}
+
+// rejectMissingMapKey returns an error if the map is nil, the given key is
+// missing, or the key value is nil.
+func rejectMissingMapKey[T any](field string, values map[string]*T, key string) error {
+	missingErr := fmt.Errorf("%s is missing required %q entry", field, key)
+	if values == nil {
+		return fmt.Errorf("%w (%s is null)", missingErr, field)
+	}
+	if values[key] == nil {
+		return missingErr
+	}
+	return nil
+}
+
+// checkSignedCommon validates the _type, spec_version and version fields that every
+// top-level metadata type carries.
+func checkSignedCommon(expectedType, actualType, specVersion string, version int64) error {
+	if actualType != expectedType {
+		return &ErrValue{Msg: fmt.Sprintf("expected metadata type %s, got - %s", expectedType, actualType)}
+	}
+	if err := checkSpecVersion(specVersion); err != nil {
+		return err
+	}
+	if version < 1 {
+		return &ErrValue{Msg: fmt.Sprintf("version must be > 0, got %d", version)}
+	}
+	return nil
+}
+
+// checkSpecVersion verifies that specVersion is a version of the TUF
+// specification this package supports. It must be MAJOR.MINOR.PATCH, or the
+// legacy MAJOR.MINOR, with each part made of ASCII digits, and its major
+// version must be the one of SPECIFICATION_VERSION. The minor and patch
+// versions are not compared, since they do not change the metadata format
+// incompatibly.
+func checkSpecVersion(specVersion string) error {
+	parts := strings.SplitN(specVersion, ".", 4)
+	if len(parts) != 2 && len(parts) != 3 {
+		return &ErrValue{Msg: fmt.Sprintf("failed to parse spec_version %q", specVersion)}
+	}
+	for _, part := range parts {
+		if part == "" || strings.Trim(part, "0123456789") != "" {
+			return &ErrValue{Msg: fmt.Sprintf("failed to parse spec_version %q", specVersion)}
+		}
+	}
+	supportedMajor, _, _ := strings.Cut(SPECIFICATION_VERSION, ".")
+	if parts[0] != supportedMajor {
+		return &ErrValue{Msg: fmt.Sprintf("unsupported spec_version %q, expected major version %s", specVersion, supportedMajor)}
+	}
+	return nil
+}
+
+// checkTopLevelRoles verifies that roles specifies every top-level role.
+// Roles other than the top-level ones are allowed, e.g. the optional mirrors
+// role.
+func checkTopLevelRoles(roles map[string]*Role) error {
+	for _, name := range TOP_LEVEL_ROLE_NAMES {
+		if roles[name] == nil {
+			return &ErrValue{Msg: fmt.Sprintf("roles is missing required top-level role %q", name)}
+		}
+	}
+	return nil
+}
+
+func checkDelegatedRoles(roles []DelegatedRole) error {
+	names := make(map[string]struct{}, len(roles))
+	for _, role := range roles {
+		if err := ValidateDelegatedRoleName(role.Name); err != nil {
+			return err
+		}
+		if role.Paths != nil && role.PathHashPrefixes != nil {
+			return &ErrValue{Msg: `not allowed to have both "paths" and "path_hash_prefixes" present`}
+		}
+		if _, ok := names[role.Name]; ok {
+			return &ErrValue{Msg: fmt.Sprintf("duplicate delegated role name %q", role.Name)}
+		}
+		names[role.Name] = struct{}{}
+	}
+	return nil
+}
+
+func (s *RootType) validate() error {
+	return errors.Join(
+		checkSignedCommon(ROOT, s.Type, s.SpecVersion, s.Version),
+		rejectNilMapValues("keys", s.Keys),
+		rejectNilMapValues("roles", s.Roles),
+		checkTopLevelRoles(s.Roles))
+}
+
+func (s *SnapshotType) validate() error {
+	return errors.Join(
+		checkSignedCommon(SNAPSHOT, s.Type, s.SpecVersion, s.Version),
+		rejectNilMapValues("meta", s.Meta))
+}
+
+func checkTargets(targets map[string]*TargetFiles) error {
+	if err := rejectNilMapValues("targets", targets); err != nil {
+		return err
+	}
+	for path, target := range targets {
+		if len(target.Hashes) == 0 {
+			return fmt.Errorf("target %q: %w", path, &ErrLengthOrHashMismatch{Msg: "hashes must not be empty for target files"})
+		}
+	}
+	return nil
+}
+
+func (s *TargetsType) validate() error {
+	err := errors.Join(
+		checkSignedCommon(TARGETS, s.Type, s.SpecVersion, s.Version),
+		checkTargets(s.Targets))
+	if d := s.Delegations; d != nil {
+		err = errors.Join(err,
+			rejectNilMapValues("delegation keys", d.Keys),
+			checkDelegatedRoles(d.Roles))
+		if role := d.SuccinctRoles; role != nil && !role.validBitLength() {
+			err = errors.Join(err, fmt.Errorf("invalid bit_length: %d, must be between 1 and 32", role.BitLength))
+		}
+	}
+	return err
+}
+
+func (s *TimestampType) validate() error {
+	return errors.Join(
+		checkSignedCommon(TIMESTAMP, s.Type, s.SpecVersion, s.Version),
+		rejectNilMapValues("meta", s.Meta),
+		rejectMissingMapKey("meta", s.Meta, SNAPSHOT+".json"))
+}
+
 func fromBytes[T Roles](data []byte) (*Metadata[T], error) {
 	meta := &Metadata[T]{}
-	// verify that the type we used to create the object is the same as the type of the metadata file
-	if err := checkType[T](data); err != nil {
+	// Check the wire fields whose absence is lost when decoding into a Go struct.
+	if err := checkSignedEnvelope(data); err != nil {
 		return nil, &ErrDeserialization{Err: err}
 	}
-	// if all is okay, unmarshal meta to the desired Metadata[T] type
 	if err := json.Unmarshal(data, meta); err != nil {
 		return nil, &ErrDeserialization{Err: err}
 	}
-	// Make sure signature key IDs are unique
-	if err := checkUniqueSignatures(meta.Signatures); err != nil {
+	if err := meta.Validate(); err != nil {
 		return nil, &ErrDeserialization{Err: err}
 	}
 	return meta, nil
@@ -1076,10 +1243,8 @@ func ValidateDelegatedRoleName(name string) error {
 	return nil
 }
 
-// checkType verifies if the generic type used to create the object is the same as the type of the metadata file in bytes
-func checkType[T Roles](data []byte) error {
+func checkSignedEnvelope(data []byte) error {
 	var m map[string]any
-	i := any(new(T))
 	if err := json.Unmarshal(data, &m); err != nil {
 		return err
 	}
@@ -1087,31 +1252,9 @@ func checkType[T Roles](data []byte) error {
 	if !ok {
 		return &ErrValue{Msg: "metadata 'signed' field is missing or not an object"}
 	}
-	signedType, ok := signed["_type"].(string)
-	if !ok {
+	if _, ok := signed["_type"].(string); !ok {
 		return &ErrValue{Msg: "no _type found in signed"}
 	}
 
-	switch i.(type) {
-	case *RootType:
-		if ROOT != signedType {
-			return &ErrValue{Msg: fmt.Sprintf("expected metadata type %s, got - %s", ROOT, signedType)}
-		}
-	case *SnapshotType:
-		if SNAPSHOT != signedType {
-			return &ErrValue{Msg: fmt.Sprintf("expected metadata type %s, got - %s", SNAPSHOT, signedType)}
-		}
-	case *TimestampType:
-		if TIMESTAMP != signedType {
-			return &ErrValue{Msg: fmt.Sprintf("expected metadata type %s, got - %s", TIMESTAMP, signedType)}
-		}
-	case *TargetsType:
-		if TARGETS != signedType {
-			return &ErrValue{Msg: fmt.Sprintf("expected metadata type %s, got - %s", TARGETS, signedType)}
-		}
-	default:
-		return &ErrValue{Msg: fmt.Sprintf("unrecognized metadata type - %s", signedType)}
-	}
-	// all okay
 	return nil
 }

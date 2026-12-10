@@ -21,7 +21,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"maps"
 	"reflect"
 	"strings"
@@ -62,41 +61,6 @@ func unmarshalExact(data []byte, v any) error {
 	return json.Unmarshal(data, v)
 }
 
-// checkSignedCommon validates the spec_version and version fields that every
-// top-level metadata type carries.
-func checkSignedCommon(specVersion string, version int64) error {
-	if err := checkSpecVersion(specVersion); err != nil {
-		return err
-	}
-	if version < 1 {
-		return &ErrValue{Msg: fmt.Sprintf("version must be > 0, got %d", version)}
-	}
-	return nil
-}
-
-// checkSpecVersion verifies that specVersion is a version of the TUF
-// specification this package supports. It must be MAJOR.MINOR.PATCH, or the
-// legacy MAJOR.MINOR, with each part made of ASCII digits, and its major
-// version must be the one of SPECIFICATION_VERSION. The minor and patch
-// versions are not compared, since they do not change the metadata format
-// incompatibly.
-func checkSpecVersion(specVersion string) error {
-	parts := strings.SplitN(specVersion, ".", 4)
-	if len(parts) != 2 && len(parts) != 3 {
-		return &ErrValue{Msg: fmt.Sprintf("failed to parse spec_version %q", specVersion)}
-	}
-	for _, part := range parts {
-		if part == "" || strings.Trim(part, "0123456789") != "" {
-			return &ErrValue{Msg: fmt.Sprintf("failed to parse spec_version %q", specVersion)}
-		}
-	}
-	supportedMajor, _, _ := strings.Cut(SPECIFICATION_VERSION, ".")
-	if parts[0] != supportedMajor {
-		return &ErrValue{Msg: fmt.Sprintf("unsupported spec_version %q, expected major version %s", specVersion, supportedMajor)}
-	}
-	return nil
-}
-
 func (signed RootType) MarshalJSON() ([]byte, error) {
 	dict := map[string]any{}
 	if len(signed.UnrecognizedFields) != 0 {
@@ -117,22 +81,6 @@ func (signed *RootType) UnmarshalJSON(data []byte) error {
 	var s Alias
 	if err := unmarshalExact(data, &s); err != nil {
 		return err
-	}
-	if err := checkSignedCommon(s.SpecVersion, s.Version); err != nil {
-		return err
-	}
-	if err := rejectNilMapValues("keys", s.Keys); err != nil {
-		return err
-	}
-	if err := rejectNilMapValues("roles", s.Roles); err != nil {
-		return err
-	}
-	// Roles other than the top-level ones are allowed, e.g. the optional
-	// mirrors role.
-	for _, name := range TOP_LEVEL_ROLE_NAMES {
-		if s.Roles[name] == nil {
-			return &ErrValue{Msg: fmt.Sprintf("roles is missing required top-level role %q", name)}
-		}
 	}
 	*signed = RootType(s)
 
@@ -170,12 +118,6 @@ func (signed *SnapshotType) UnmarshalJSON(data []byte) error {
 	if err := unmarshalExact(data, &s); err != nil {
 		return err
 	}
-	if err := checkSignedCommon(s.SpecVersion, s.Version); err != nil {
-		return err
-	}
-	if err := rejectNilMapValues("meta", s.Meta); err != nil {
-		return err
-	}
 	*signed = SnapshotType(s)
 
 	var dict map[string]any
@@ -209,15 +151,6 @@ func (signed *TimestampType) UnmarshalJSON(data []byte) error {
 	var s Alias
 	if err := unmarshalExact(data, &s); err != nil {
 		return err
-	}
-	if err := checkSignedCommon(s.SpecVersion, s.Version); err != nil {
-		return err
-	}
-	if err := rejectNilMapValues("meta", s.Meta); err != nil {
-		return err
-	}
-	if s.Meta[SNAPSHOT+".json"] == nil {
-		return fmt.Errorf("meta is missing required %q entry", SNAPSHOT+".json")
 	}
 	*signed = TimestampType(s)
 
@@ -256,17 +189,13 @@ func (signed *TargetsType) UnmarshalJSON(data []byte) error {
 	if err := unmarshalExact(data, &s); err != nil {
 		return err
 	}
-	if err := checkSignedCommon(s.SpecVersion, s.Version); err != nil {
-		return err
-	}
-	if err := rejectNilMapValues("targets", s.Targets); err != nil {
-		return err
-	}
 	*signed = TargetsType(s)
 
 	// populate the path field for each target
 	for name, targetFile := range signed.Targets {
-		targetFile.Path = name
+		if targetFile != nil {
+			targetFile.Path = name
+		}
 	}
 
 	var dict map[string]any
@@ -337,10 +266,6 @@ func (signed *TargetFiles) UnmarshalJSON(data []byte) error {
 	if err := unmarshalExact(data, &s); err != nil {
 		return err
 	}
-	// Per TUF spec, hashes are mandatory for target files
-	if len(s.Hashes) == 0 {
-		return fmt.Errorf("hashes must not be empty for target files")
-	}
 	*signed = TargetFiles(s)
 
 	var dict map[string]any
@@ -395,6 +320,8 @@ func (meta Metadata[T]) MarshalJSON() ([]byte, error) {
 	return json.Marshal(dict)
 }
 
+// UnmarshalJSON decodes the JSON representation, including unrecognized fields.
+// Call [Metadata.Validate] before using the decoded metadata.
 func (meta *Metadata[T]) UnmarshalJSON(data []byte) error {
 	tmp := any(new(T))
 	var m map[string]any
@@ -558,16 +485,6 @@ func (d *Delegations) UnmarshalJSON(data []byte) error {
 	if err := unmarshalExact(data, &a); err != nil {
 		return err
 	}
-	if err := rejectNilMapValues("delegation keys", a.Keys); err != nil {
-		return err
-	}
-	names := make(map[string]struct{}, len(a.Roles))
-	for _, role := range a.Roles {
-		if _, ok := names[role.Name]; ok {
-			return &ErrValue{Msg: fmt.Sprintf("duplicate delegated role name %q", role.Name)}
-		}
-		names[role.Name] = struct{}{}
-	}
 	*d = Delegations(a)
 
 	var dict map[string]any
@@ -578,18 +495,6 @@ func (d *Delegations) UnmarshalJSON(data []byte) error {
 	delete(dict, "roles")
 	delete(dict, "succinct_roles")
 	d.UnrecognizedFields = dict
-	return nil
-}
-
-func rejectNilMapValues[T any](field string, values map[string]*T) error {
-	if values == nil {
-		return fmt.Errorf("%s must not be null", field)
-	}
-	for name, value := range values {
-		if value == nil {
-			return fmt.Errorf("%s entry %q is null", field, name)
-		}
-	}
 	return nil
 }
 
@@ -619,13 +524,6 @@ func (role *DelegatedRole) UnmarshalJSON(data []byte) error {
 	var a Alias
 	if err := unmarshalExact(data, &a); err != nil {
 		return err
-	}
-	if err := ValidateDelegatedRoleName(a.Name); err != nil {
-		return err
-	}
-	// make sure we have only one of the two (per spec)
-	if a.Paths != nil && a.PathHashPrefixes != nil {
-		return &ErrValue{Msg: "failed to unmarshal: not allowed to have both \"paths\" and \"path_hash_prefixes\" present"}
 	}
 	*role = DelegatedRole(a)
 
@@ -662,15 +560,6 @@ func (role *SuccinctRoles) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*role = SuccinctRoles(a)
-
-	// Validate BitLength: must be between 1 and 32 inclusive.
-	// - BitLength determines the number of bins as 2^BitLength
-	// - We use the leftmost BitLength bits of a SHA-256 hash (32 bits max from 4 bytes)
-	// - BitLength < 1 would result in 0 or fractional bins
-	// - BitLength > 32 would cause a negative shift value in GetRolesForTarget
-	if role.BitLength < 1 || role.BitLength > 32 {
-		return fmt.Errorf("invalid bit_length: %d, must be between 1 and 32", role.BitLength)
-	}
 
 	var dict map[string]any
 	if err := json.Unmarshal(data, &dict); err != nil {

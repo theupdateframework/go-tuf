@@ -140,6 +140,13 @@ signatures and makes it easier to access and modify metadata content. It is pure
 focused on individual pieces of Metadata and provides no concepts like “repository”
 or “update workflow”.
 
+  `Metadata.FromBytes` and `Metadata.FromFile` validate the decoded metadata.
+  If you decode a complete metadata object with `json.Unmarshal` directly,
+  call `meta.Validate()` before using it. Raw decoding also supports partial
+  objects for inspecting or round-tripping extensions. Validation checks the
+  metadata structure. Use the updater for signature verification, expiry,
+  and rollback protection.
+
 ### The `trustedmetadata` package
 
 * A `TrustedMetadata` instance ensures that the collection of metadata in it is valid
