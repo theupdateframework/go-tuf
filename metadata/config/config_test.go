@@ -230,6 +230,19 @@ func TestEnsurePathsExistTable(t *testing.T) {
 			errorIs:     os.ErrNotExist,
 		},
 		{
+			name: "creates only LocalMetadataDir when LocalTargetsDir is empty",
+			buildConfig: func(t *testing.T) *UpdaterConfig {
+				t.Helper()
+				tmp := t.TempDir()
+				cfg, err := New("https://example.com", helpers.CreateTestRootJSON(t))
+				assert.NoError(t, err)
+				cfg.LocalMetadataDir = filepath.Join(tmp, "metadata")
+				cfg.LocalTargetsDir = ""
+				return cfg
+			},
+			expectError: false,
+		},
+		{
 			name: "fails when metadata dir path is a file",
 			buildConfig: func(t *testing.T) *UpdaterConfig {
 				t.Helper()
@@ -313,8 +326,8 @@ func TestEnsurePathsExistTable(t *testing.T) {
 			if !cfg.DisableLocalCache {
 				if cfg.MetadataStore == nil {
 					assert.DirExists(t, cfg.LocalMetadataDir)
-					assert.DirExists(t, cfg.LocalTargetsDir)
-				} else if cfg.LocalTargetsDir != "" {
+				}
+				if cfg.LocalTargetsDir != "" {
 					assert.DirExists(t, cfg.LocalTargetsDir)
 				}
 			}
