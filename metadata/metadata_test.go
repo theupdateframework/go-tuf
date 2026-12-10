@@ -3310,6 +3310,40 @@ func TestFromBytesMatchesFieldNamesExactly(t *testing.T) {
 	assert.Contains(t, root.Signed.Roles[ROOT].UnrecognizedFields, "KeyIDs")
 }
 
+func TestUnrecognizedIntegerSurvivesRoundTrip(t *testing.T) {
+	// Canonical JSON integers are not limited to what a float64 can hold, so an
+	// unrecognized field can carry one above 2^53, e.g. a nanosecond timestamp.
+	// It is part of the signed bytes and has to be kept exactly.
+	const big = "1765000000123456789"
+
+	root := Root(fixedExpire)
+	_, private, err := ed25519.GenerateKey(nil)
+	assert.NoError(t, err)
+	key, err := KeyFromPublicKey(private.Public())
+	assert.NoError(t, err)
+	assert.NoError(t, root.Signed.AddKey(key, ROOT))
+	root.Signed.UnrecognizedFields = map[string]any{"x-created-ns": json.Number(big)}
+	root.Signed.Roles[ROOT].UnrecognizedFields = map[string]any{"x-serials": []any{json.Number(big)}}
+	signer, err := signature.LoadSigner(private, crypto.Hash(0))
+	assert.NoError(t, err)
+	_, err = root.Sign(signer)
+	assert.NoError(t, err)
+	assert.NoError(t, root.VerifyDelegate(ROOT, root))
+
+	data, err := root.ToBytes(false)
+	assert.NoError(t, err)
+	assert.Contains(t, string(data), `"x-created-ns":`+big)
+
+	loaded, err := Root().FromBytes(data)
+	assert.NoError(t, err)
+	// the signature made over the original bytes still verifies
+	assert.NoError(t, loaded.VerifyDelegate(ROOT, loaded))
+	// and writing the metadata back out does not change it
+	written, err := loaded.ToBytes(false)
+	assert.NoError(t, err)
+	assert.Equal(t, string(data), string(written))
+}
+
 // reparseTopLevel writes one metadata file of each top-level type with the
 // given spec_version and version, and returns the error from reading each one
 // back, keyed by type.
