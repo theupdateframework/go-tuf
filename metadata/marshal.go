@@ -21,7 +21,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"maps"
 	"reflect"
 	"strings"
@@ -321,6 +320,8 @@ func (meta Metadata[T]) MarshalJSON() ([]byte, error) {
 	return json.Marshal(dict)
 }
 
+// UnmarshalJSON decodes the JSON representation, including unrecognized fields.
+// Call [Metadata.Validate] before using the decoded metadata.
 func (meta *Metadata[T]) UnmarshalJSON(data []byte) error {
 	tmp := any(new(T))
 	var m map[string]any
@@ -524,13 +525,6 @@ func (role *DelegatedRole) UnmarshalJSON(data []byte) error {
 	if err := unmarshalExact(data, &a); err != nil {
 		return err
 	}
-	if err := ValidateDelegatedRoleName(a.Name); err != nil {
-		return err
-	}
-	// make sure we have only one of the two (per spec)
-	if a.Paths != nil && a.PathHashPrefixes != nil {
-		return &ErrValue{Msg: "failed to unmarshal: not allowed to have both \"paths\" and \"path_hash_prefixes\" present"}
-	}
 	*role = DelegatedRole(a)
 
 	var dict map[string]any
@@ -566,15 +560,6 @@ func (role *SuccinctRoles) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*role = SuccinctRoles(a)
-
-	// Validate BitLength: must be between 1 and 32 inclusive.
-	// - BitLength determines the number of bins as 2^BitLength
-	// - We use the leftmost BitLength bits of a SHA-256 hash (32 bits max from 4 bytes)
-	// - BitLength < 1 would result in 0 or fractional bins
-	// - BitLength > 32 would cause a negative shift value in GetRolesForTarget
-	if role.BitLength < 1 || role.BitLength > 32 {
-		return fmt.Errorf("invalid bit_length: %d, must be between 1 and 32", role.BitLength)
-	}
 
 	var dict map[string]any
 	if err := json.Unmarshal(data, &dict); err != nil {
