@@ -20,10 +20,13 @@ package multirepo
 import (
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -669,4 +672,182 @@ func TestNewDefaultsTargetsDirPerRepository(t *testing.T) {
 	_, err = New(cfg)
 	require.NoError(t, err)
 	assert.DirExists(t, filepath.Join(cfg.LocalMetadataDir, "test-repo", "targets"))
+}
+
+func TestNewRejectsInvalidMappingThreshold(t *testing.T) {
+	rootBytes := []byte(`{"signatures":[],"signed":{}}`)
+	tests := []struct {
+		name    string
+		mapping string
+	}{
+		{
+			name: "omitted threshold defaults to zero",
+			mapping: `{
+				"paths": ["*"],
+				"repositories": ["repo-a", "repo-b"],
+				"terminating": true
+			}`,
+		},
+		{
+			name: "explicit zero threshold",
+			mapping: `{
+				"paths": ["*"],
+				"repositories": ["repo-a", "repo-b"],
+				"threshold": 0,
+				"terminating": true
+			}`,
+		},
+		{
+			name: "negative threshold",
+			mapping: `{
+				"paths": ["*"],
+				"repositories": ["repo-a", "repo-b"],
+				"threshold": -1,
+				"terminating": true
+			}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mapJSON := []byte(`{
+				"repositories": {
+					"repo-a": ["https://example.com/a"],
+					"repo-b": ["https://example.com/b"]
+				},
+				"mapping": [` + tt.mapping + `]
+			}`)
+			_, err := NewConfig(mapJSON, map[string][]byte{
+				"repo-a": rootBytes,
+				"repo-b": rootBytes,
+			})
+			require.Error(t, err, "NewConfig() should reject mapping with threshold < 1")
+			assert.ErrorIs(t, err, ErrInvalidMappingThreshold)
+		})
+	}
+}
+
+func TestGetTargetInfoRejectsDirectNonPositiveThreshold(t *testing.T) {
+	// Callers can construct MultiRepoClient directly via exported fields without
+	// going through NewConfig/New. GetTargetInfo must still reject threshold < 1
+	// rather than letting a single repository satisfy len(repos) >= 0.
+	repoA := simulator.NewTestRepository(t)
+	defer repoA.Cleanup()
+	repoA.AddTarget("targets", []byte("only-in-a"), "artifact.tgz")
+	repoA.UpdateSnapshot()
+	cfgA, err := repoA.GetUpdaterConfig()
+	require.NoError(t, err)
+	updaterA, err := updater.New(cfgA)
+	require.NoError(t, err)
+
+	repoB := simulator.NewTestRepository(t)
+	defer repoB.Cleanup()
+	cfgB, err := repoB.GetUpdaterConfig()
+	require.NoError(t, err)
+	updaterB, err := updater.New(cfgB)
+	require.NoError(t, err)
+
+	buildClient := func(threshold int, repos []string) *MultiRepoClient {
+		return &MultiRepoClient{
+			TUFClients: map[string]*updater.Updater{
+				"repo-a": updaterA,
+				"repo-b": updaterB,
+			},
+			Config: &MultiRepoConfig{
+				RepoMap: &MultiRepoMapType{
+					Repositories: map[string][]string{
+						"repo-a": {"https://example.com/a"},
+						"repo-b": {"https://example.com/b"},
+					},
+					Mapping: []*Mapping{
+						{
+							Paths:        []string{"*"},
+							Repositories: repos,
+							Threshold:    threshold,
+							Terminating:  true,
+						},
+					},
+				},
+			},
+		}
+	}
+
+	// Control: threshold=2 requires both repositories, so only repo-a listing artifact.tgz fails.
+	_, _, err = buildClient(2, []string{"repo-a", "repo-b"}).GetTargetInfo("artifact.tgz")
+	require.Error(t, err)
+
+	// Non-positive thresholds must be rejected with ErrInvalidMappingThreshold
+	// rather than letting 1 >= 0 accept a single repository.
+	for _, invalidThreshold := range []int{0, -1} {
+		_, _, err = buildClient(invalidThreshold, []string{"repo-a", "repo-b"}).GetTargetInfo("artifact.tgz")
+		require.Error(t, err, "GetTargetInfo() must reject threshold=%d", invalidThreshold)
+		assert.ErrorIs(t, err, ErrInvalidMappingThreshold)
+	}
+
+	// Direct construction referencing an unknown repository must return ErrUnknownMappingRepo instead of panicking.
+	_, _, err = buildClient(1, []string{"missing-repo"}).GetTargetInfo("artifact.tgz")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrUnknownMappingRepo)
+}
+
+func TestGetTargetInfoNonTerminatingOverlappingPathsConsultedOnce(t *testing.T) {
+	// TAP 4 steps 1 and 4.2: once a mapping matches the requested target path
+	// and fails to reach its threshold with terminating=false, the search must
+	// advance to the next mapping rather than re-evaluating the same mapping on
+	// every additional matching glob in Paths.
+	runWithFirstMappingPaths := func(t *testing.T, pathsJSON string) int32 {
+		t.Helper()
+		var repoARequests atomic.Int32
+		failingA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			repoARequests.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		t.Cleanup(failingA.Close)
+		_, rootA := serveSimulator(t)
+		repoBURL, rootB := serveSimulator(t, "fulcio.json")
+
+		mapJSON := fmt.Sprintf(`{
+			"repositories": {
+				"repo-a": [%q],
+				"repo-b": [%q]
+			},
+			"mapping": [
+				{
+					"paths": %s,
+					"repositories": ["repo-a"],
+					"threshold": 1,
+					"terminating": false
+				},
+				{
+					"paths": ["*"],
+					"repositories": ["repo-b"],
+					"threshold": 1,
+					"terminating": true
+				}
+			]
+		}`, failingA.URL+"/metadata", repoBURL, pathsJSON)
+
+		cfg, err := NewConfig([]byte(mapJSON), map[string][]byte{
+			"repo-a": rootA,
+			"repo-b": rootB,
+		})
+		require.NoError(t, err)
+		cfg.LocalMetadataDir = t.TempDir()
+		cfg.LocalTargetsDir = t.TempDir()
+
+		client, err := New(cfg)
+		require.NoError(t, err)
+
+		info, repos, err := client.GetTargetInfo("fulcio.json")
+		require.NoError(t, err)
+		require.NotNil(t, info)
+		assert.Equal(t, []string{"repo-b"}, repos)
+		return repoARequests.Load()
+	}
+
+	singleGlobRequests := runWithFirstMappingPaths(t, `["fulcio*"]`)
+	require.Greater(t, singleGlobRequests, int32(0), "expected repo-a to be consulted once")
+
+	threeGlobsRequests := runWithFirstMappingPaths(t, `["fulcio*", "*.json", "*"]`)
+	assert.Equal(t, singleGlobRequests, threeGlobsRequests, "non-terminating mapping with 3 matching globs must consult repo-a the same number of times as 1 matching glob")
 }
