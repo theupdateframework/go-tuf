@@ -108,6 +108,9 @@ What a custom signer has to comply with:
 | RSA        | `rsassa-pss-sha256` | RSASSA-PSS with SHA-256 (not PKCS #1 v1.5) |
 | ML-DSA     | `ml-dsa-44/1`, `ml-dsa-65/1` or `ml-dsa-87/1` | ML-DSA with an empty context over the message |
 
+When verifying, go-tuf also accepts RSA keys with the `rsassa-pss-sha384` and `rsassa-pss-sha512` schemes
+(RSASSA-PSS with SHA-384 and SHA-512), but `Sign` always gives an RSA key the `rsassa-pss-sha256` scheme.
+
 ### Loading keys from files
 
 There is no go-tuf specific key file format. Read the file and decode it with sigstore's
