@@ -790,7 +790,7 @@ func (role *SuccinctRoles) GetRolesForTarget(targetFilepath string) []RoleResult
 // GetRoles returns the names of all different delegated roles
 func (role *SuccinctRoles) GetRoles() []string {
 	res := []string{}
-	suffixLen, numberOfBins := role.GetSuffixLen()
+	suffixLen, numberOfBins := role.suffixLenAndBins()
 
 	for binNumber := range numberOfBins {
 		suffix := fmt.Sprintf("%0*x", suffixLen, binNumber)
@@ -800,17 +800,26 @@ func (role *SuccinctRoles) GetRoles() []string {
 }
 
 func (role *SuccinctRoles) GetSuffixLen() (int, int) {
+	suffixLen, numberOfBins := role.suffixLenAndBins()
+	// on a 32-bit platform 2^31 and 2^32 bins do not fit in an int
+	return suffixLen, int(min(numberOfBins, math.MaxInt))
+}
+
+// suffixLenAndBins returns the number of hex digits in a bin name suffix and the
+// number of bins. The count is an int64 because with a bit_length of 31 or 32
+// (32 is the maximum) it does not fit in a 32-bit int.
+func (role *SuccinctRoles) suffixLenAndBins() (int, int64) {
 	if !role.validBitLength() {
 		return 0, 0
 	}
-	numberOfBins := int(math.Pow(2, float64(role.BitLength)))
-	return len(strconv.FormatInt(int64(numberOfBins-1), 16)), numberOfBins
+	numberOfBins := int64(1) << role.BitLength
+	return len(strconv.FormatInt(numberOfBins-1, 16)), numberOfBins
 }
 
 // IsDelegatedRole returns whether the given roleName is in one of
 // the delegated roles that “SuccinctRoles“ represents
 func (role *SuccinctRoles) IsDelegatedRole(roleName string) bool {
-	suffixLen, numberOfBins := role.GetSuffixLen()
+	suffixLen, numberOfBins := role.suffixLenAndBins()
 
 	expectedPrefix := fmt.Sprintf("%s-", role.NamePrefix)
 
@@ -827,7 +836,7 @@ func (role *SuccinctRoles) IsDelegatedRole(roleName string) bool {
 
 	// make sure suffix is hex value and get bin number
 	value, err := strconv.ParseInt(suffix, 16, 64)
-	if err != nil || value < 0 || value >= int64(numberOfBins) {
+	if err != nil || value < 0 || value >= numberOfBins {
 		return false
 	}
 
