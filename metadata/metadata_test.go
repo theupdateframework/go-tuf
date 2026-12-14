@@ -3680,3 +3680,80 @@ func TestValidateAfterUnmarshal(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeRawCustom(t *testing.T) {
+	// Valid JSON outside float64 range detects any intermediate conversion to
+	// interface{} in the envelope, signed role or target file.
+	const custom = `{"n":1e400}`
+	data := []byte(`{"signed":{"_type":"targets","spec_version":"1.0","version":1,"targets":{` +
+		`"a":{"length":1,"hashes":{"sha256":"00"},"custom":` + custom + `}}},"signatures":[]}`)
+	meta, err := Targets().FromBytes(data)
+	require.NoError(t, err)
+	target := meta.Signed.Targets["a"]
+	require.NotNil(t, target)
+	assert.Equal(t, "a", target.Path)
+	require.NotNil(t, target.Custom)
+	assert.Equal(t, custom, string(*target.Custom))
+
+	// Extensions still use the public map[string]any representation.
+	_, err = Targets().FromBytes(bytes.Replace(data, []byte(`"custom"`), []byte(`"Custom"`), 1))
+	assert.ErrorIs(t, err, &ErrDeserialization{})
+}
+
+func TestSignedExtensionsRoundTrip(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	key, err := KeyFromPublicKey(pub)
+	require.NoError(t, err)
+	signer, err := signature.LoadSigner(priv, crypto.Hash(0))
+	require.NoError(t, err)
+
+	root := Root(fixedExpire)
+	require.NoError(t, root.Signed.AddKey(key, ROOT))
+	root.Signed.UnrecognizedFields = map[string]any{"Version": "extension"}
+	root.Signed.Roles[ROOT].UnrecognizedFields = map[string]any{
+		"KeyIDs": []any{nil, true, map[string]any{"n": float64(3)}},
+	}
+	_, err = root.Sign(signer)
+	require.NoError(t, err)
+	root.Signatures[0].UnrecognizedFields = map[string]any{"Sig": false}
+
+	data, err := root.ToBytes(false)
+	require.NoError(t, err)
+	decoded, err := Root().FromBytes(data)
+	require.NoError(t, err)
+	require.NoError(t, root.VerifyDelegate(ROOT, decoded))
+	assert.Equal(t, root.Signed.Roles[ROOT].UnrecognizedFields, decoded.Signed.Roles[ROOT].UnrecognizedFields)
+	out, err := decoded.ToBytes(false)
+	require.NoError(t, err)
+	assert.Equal(t, data, out)
+}
+
+func TestVerifyRepeatedDelegationPaths(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	key, err := KeyFromPublicKey(pub)
+	require.NoError(t, err)
+	signer, err := signature.LoadSigner(priv, crypto.Hash(0))
+	require.NoError(t, err)
+	root := Root(fixedExpire)
+	require.NoError(t, root.Signed.AddKey(key, TARGETS))
+	targets := Targets(fixedExpire)
+	targets.Signed.Delegations = &Delegations{
+		Keys:  map[string]*Key{},
+		Roles: []DelegatedRole{{Name: "child", Paths: []string{"dir/*"}}},
+	}
+	_, err = targets.Sign(signer)
+	require.NoError(t, err)
+	data, err := targets.ToBytes(false)
+	require.NoError(t, err)
+
+	// encoding/json reuses the first array's string when decoding null
+	// at the same position in a repeated field. This affects signed bytes.
+	const paths = `"paths":["dir/*"]`
+	require.Contains(t, string(data), paths)
+	data = bytes.Replace(data, []byte(paths), []byte(paths+`,"paths":[null]`), 1)
+	decoded, err := Targets().FromBytes(data)
+	require.NoError(t, err)
+	require.NoError(t, root.VerifyDelegate(TARGETS, decoded))
+}

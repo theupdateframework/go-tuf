@@ -18,6 +18,7 @@
 package metadata
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"reflect"
 	"testing"
@@ -426,5 +427,139 @@ func TestComplexStructuresMarshaling(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			assertMarshalRoundTrip(t, tt.input, tt.wantJSON)
 		})
+	}
+}
+
+func TestDecodeStopsAtListError(t *testing.T) {
+	// Inspect the temporary list because public methods discard it on error.
+	var roles metadataList[DelegatedRole]
+	var signatures metadataList[Signature]
+	var ids metadataList[string]
+	require.Error(t, json.Unmarshal([]byte(`[{"name":"first"},{"name":false},{"name":"later"}]`), &roles))
+	require.Len(t, roles, 1)
+	assert.Equal(t, "first", roles[0].Name)
+	require.Error(t, json.Unmarshal([]byte(`[{"sig":"zz"},{"sig":"00"}]`), &signatures))
+	assert.Empty(t, signatures)
+	require.Error(t, json.Unmarshal([]byte(`[false,"later"]`), &ids))
+	assert.Empty(t, ids)
+}
+
+func TestDecodeExistingMemberSemantics(t *testing.T) {
+	// Preserve the existing treatment of repeated names and case variants.
+	var role Role
+	require.NoError(t, json.Unmarshal([]byte(`{"threshold":1,"threshold":null,"x":{"a":1,"a":2}}`), &role))
+	assert.Equal(t, 1, role.Threshold)
+	assert.Equal(t, map[string]any{"a": float64(2)}, role.UnrecognizedFields["x"])
+
+	// Filtering a case variant uses the last raw value of each exact name.
+	require.NoError(t, json.Unmarshal([]byte(`{"threshold":1,"threshold":null,"Threshold":2}`), &role))
+	assert.Zero(t, role.Threshold)
+	assert.Equal(t, float64(2), role.UnrecognizedFields["Threshold"])
+
+	var target TargetFiles
+	require.NoError(t, json.Unmarshal([]byte(`{"custom":{"x":1,"x":2}}`), &target))
+	require.NotNil(t, target.Custom)
+	assert.Equal(t, `{"x":1,"x":2}`, string(*target.Custom))
+}
+
+func TestDecodeListErrorPreservesReceiver(t *testing.T) {
+	meta := Targets(fixedExpire)
+	before, err := meta.ToBytes(false)
+	require.NoError(t, err)
+	input := []byte(`{"signed":{"_type":"targets"},"signatures":[{"sig":"zz"},{"sig":"aa"}]}`)
+	_, err = meta.FromBytes(input)
+	require.ErrorIs(t, err, &ErrDeserialization{})
+	require.ErrorIs(t, err, hex.InvalidByteError('z'))
+	require.ErrorIs(t, json.Unmarshal(input, meta), hex.InvalidByteError('z'))
+	after, err := meta.ToBytes(false)
+	require.NoError(t, err)
+	assert.Equal(t, before, after)
+
+	var typeErr *json.UnmarshalTypeError
+	err = json.Unmarshal([]byte(`{"paths":["ok",false,"later"]}`), &DelegatedRole{})
+	require.ErrorAs(t, err, &typeErr)
+}
+
+func TestDecodeNullAndEmptyLists(t *testing.T) {
+	var meta Metadata[TargetsType]
+	empty := []byte(`{"signatures":[],"signed":{"delegations":{"roles":[]}}}`)
+	require.NoError(t, json.Unmarshal(empty, &meta))
+	require.NotNil(t, meta.Signed.Delegations)
+	assert.Equal(t, []Signature{}, meta.Signatures)
+	assert.Equal(t, []DelegatedRole{}, meta.Signed.Delegations.Roles)
+
+	null := []byte(`{"signatures":null,"signed":{"delegations":{"roles":null}}}`)
+	require.NoError(t, json.Unmarshal(null, &meta))
+	require.NotNil(t, meta.Signed.Delegations)
+	assert.Nil(t, meta.Signatures)
+	assert.Nil(t, meta.Signed.Delegations.Roles)
+}
+
+func TestDirectUnmarshalErrors(t *testing.T) {
+	var role Role
+	var syntax *json.SyntaxError
+	require.ErrorAs(t, role.UnmarshalJSON([]byte(`{"threshold":`)), &syntax)
+	require.ErrorAs(t, role.UnmarshalJSON([]byte(`{}[]`)), &syntax)
+	var wrongType *json.UnmarshalTypeError
+	require.ErrorAs(t, role.UnmarshalJSON([]byte(`{"threshold":"one"}`)), &wrongType)
+	assert.Contains(t, wrongType.Field, "threshold")
+	assert.Equal(t, reflect.TypeFor[int](), wrongType.Type)
+
+	var meta Metadata[TargetsType]
+	require.ErrorAs(t, meta.UnmarshalJSON([]byte(`{"signed":{"version":false}}`)), &wrongType)
+	assert.Equal(t, reflect.TypeFor[int64](), wrongType.Type)
+	require.ErrorIs(t, meta.UnmarshalJSON([]byte(`{"signatures":[{"sig":"zz"}]}`)), hex.InvalidByteError('z'))
+}
+
+func TestDirectUnmarshalSyntaxTakesPrecedence(t *testing.T) {
+	for _, tc := range []struct {
+		dst   json.Unmarshaler
+		input string
+	}{
+		{&Role{}, `{"threshold":false,}`},
+		{&Metadata[TargetsType]{}, `{"signatures":[{"sig":"zz"}]} []`},
+	} {
+		var syntax *json.SyntaxError
+		err := tc.dst.UnmarshalJSON([]byte(tc.input))
+		require.ErrorAs(t, err, &syntax)
+		assert.NotErrorIs(t, err, hex.InvalidByteError('z'))
+	}
+}
+
+func TestDecodeStopsBeforeLaterList(t *testing.T) {
+	// Inspect the temporary destination before UnmarshalJSON discards it.
+	type Alias Delegations
+	for _, input := range []string{
+		`{"keys":false,"roles":[{"name":"later"}]}`,
+		`{"keys":{"bad":{"keytype":false}},"roles":[{"name":"later"}]}`,
+		`{"roles":[0],"roles":[{"name":"later"}]}`,
+		// Case filtering keeps only the last occurrence, at its own position.
+		`{"roles":[],"keys":false,"roles":[{"name":"later"}],"Roles":[]}`,
+		`{"Roles":[],"roles":[{}],"keys":false,"ro\u006ces":[{}]}`,
+	} {
+		var dst Alias
+		require.Error(t, unmarshalExact([]byte(input), &dst, &dst.UnrecognizedFields))
+		assert.Empty(t, dst.Roles, input)
+	}
+}
+
+func TestFilteredMembersUseLastOccurrence(t *testing.T) {
+	// Both earlier values are invalid but superseded by later ones.
+	var d Delegations
+	input := `{"roles":false,"keys":false,"Roles":["extension"],"keys":{},"roles":[{"name":"last"}]}`
+	require.NoError(t, json.Unmarshal([]byte(input), &d))
+	require.Len(t, d.Roles, 1)
+	assert.Equal(t, "last", d.Roles[0].Name)
+	assert.Equal(t, []any{"extension"}, d.UnrecognizedFields["Roles"])
+}
+
+func TestRepeatedListReusesElements(t *testing.T) {
+	for _, input := range []string{
+		`{"keyids":["one","two"],"keyids":[null,"new"]}`,
+		`{"keyids":["one","two"],"keyids":["one"],"keyids":[null,"new"]}`,
+	} {
+		var role Role
+		require.NoError(t, json.Unmarshal([]byte(input), &role))
+		assert.Equal(t, []string{"one", "new"}, role.KeyIDs)
 	}
 }
