@@ -55,7 +55,9 @@ type ContextFetcher interface {
 	DownloadFileContext(ctx context.Context, urlPath string, maxLength int64) ([]byte, error)
 }
 
-// DefaultFetcher implements Fetcher and ContextFetcher
+// DefaultFetcher implements Fetcher and ContextFetcher. It requests identity
+// encoding. If a server sends gzip anyway, the standard HTTP transport returns
+// the compressed bytes and the download limit applies to those bytes.
 type DefaultFetcher struct {
 	//  httpClient configuration
 	httpUserAgent string
@@ -88,6 +90,10 @@ func (d *DefaultFetcher) DownloadFileContext(ctx context.Context, urlPath string
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// Prevent net/http from transparently decoding gzip before the limit
+	// is applied. A decoder can consume more input than it returns.
+	req.Header.Set("Accept-Encoding", "identity")
+
 	// Use in case of multiple sessions.
 	if d.httpUserAgent != "" {
 		req.Header.Set("User-Agent", d.httpUserAgent)
