@@ -18,47 +18,161 @@
 package metadata
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"maps"
 	"reflect"
+	"slices"
 	"strings"
 )
 
-// The following marshal/unmarshal methods override the default behavior for for each TUF type
-// in order to support unrecognized fields
-
-// unmarshalExact works like json.Unmarshal for a pointer to a struct, but
-// matches JSON names to fields exactly. encoding/json also accepts a name that
-// differs from a field's name only by case; such a member is an unrecognized
-// field, so it is left out when decoding into v.
-func unmarshalExact(data []byte, v any) error {
+// Distinguish metadata fields from extensions by their exact JSON names.
+// Only extensions need a generic representation for re-serialization.
+func unmarshalExact(data []byte, dst any, unknown *map[string]any) error {
 	var members map[string]json.RawMessage
 	if err := json.Unmarshal(data, &members); err != nil {
-		return json.Unmarshal(data, v)
+		return json.Unmarshal(data, dst)
 	}
-	t := reflect.TypeOf(v).Elem()
-	dropped := false
-	for i := range t.NumField() {
-		field, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
-		if field == "-" {
+	if members == nil {
+		return nil
+	}
+	*unknown = make(map[string]any)
+	v := reflect.ValueOf(dst).Elem()
+	fields := make(map[string]any, v.NumField())
+	for i := range v.NumField() {
+		name, _, _ := strings.Cut(v.Type().Field(i).Tag.Get("json"), ",")
+		if name != "-" {
+			fields[name] = v.Field(i).Addr().Interface()
+		}
+	}
+	// Historically filtering case variants collapsed repeated names to
+	// their last raw value. Preserve that behavior for signed metadata.
+	filtered := false
+	for name, raw := range members {
+		if fields[name] != nil {
 			continue
 		}
-		for name := range members {
-			if name != field && strings.EqualFold(name, field) {
-				delete(members, name)
-				dropped = true
+		for tag := range fields {
+			if strings.EqualFold(name, tag) {
+				filtered = true
+				break
 			}
 		}
-	}
-	if dropped {
-		var err error
-		if data, err = json.Marshal(members); err != nil {
+		var value any
+		if err := json.Unmarshal(raw, &value); err != nil {
 			return err
 		}
+		(*unknown)[name] = value
 	}
-	return json.Unmarshal(data, v)
+	// No typed list can be reached from these leaves. Avoid an extra
+	// streaming decoder per file in large targets and snapshot metadata.
+	if !filtered {
+		switch dst.(type) {
+		case *targetFilesWire, *metaFilesWire, *keyWire, *keyValWire, *signatureWire:
+			return json.Unmarshal(data, dst)
+		}
+	}
+	// A whole-struct decode can allocate later lists after a field failed.
+	// Decode each field in wire order and return at the first error.
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	var raw json.RawMessage
+	var filteredOrder []string
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		name := key.(string)
+		field := fields[name]
+		if filtered || field == nil {
+			if err := dec.Decode(&raw); err != nil {
+				return err
+			}
+			// A repeated field's last value must not jump ahead of an
+			// intervening error. Keep one position per known field.
+			if field != nil {
+				if i := slices.Index(filteredOrder, name); i >= 0 {
+					filteredOrder = slices.Delete(filteredOrder, i, i+1)
+				}
+				filteredOrder = append(filteredOrder, name)
+			}
+			continue
+		}
+		if err := dec.Decode(listDestination(field)); err != nil {
+			return fieldError(name, err)
+		}
+	}
+	for _, name := range filteredOrder {
+		if err := json.Unmarshal(members[name], listDestination(fields[name])); err != nil {
+			return fieldError(name, err)
+		}
+	}
+	return nil
+}
+
+func fieldError(name string, err error) error {
+	if e, ok := err.(*json.UnmarshalTypeError); ok && e.Field == "" {
+		e.Field = name
+	}
+	return err
+}
+
+// Keep the public slice types while decoding their elements one at a time.
+func listDestination(dst any) any {
+	switch field := dst.(type) {
+	case *[]string:
+		return (*metadataList[string])(field)
+	case *[]Signature:
+		return (*metadataList[Signature])(field)
+	case *[]DelegatedRole:
+		return (*metadataList[DelegatedRole])(field)
+	default:
+		return dst
+	}
+}
+
+// encoding/json may keep filling a slice after an element error. Decode
+// one element at a time so an invalid list never allocates its typed tail.
+type metadataList[T any] []T
+
+func (list *metadataList[T]) UnmarshalJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if tok == nil {
+		*list = nil
+		return nil
+	}
+	if tok != json.Delim('[') {
+		return json.Unmarshal(data, new([]T))
+	}
+	// Like encoding/json, reuse existing elements on a repeated field.
+	// In particular, decoding null into a string leaves its value intact.
+	previous := (*list)[:cap(*list)]
+	*list = (*list)[:0]
+	for dec.More() {
+		var elem T
+		if i := len(*list); i < len(previous) {
+			elem = previous[i]
+		}
+		if err := dec.Decode(&elem); err != nil {
+			return err
+		}
+		*list = append(*list, elem)
+	}
+	if len(*list) == 0 {
+		*list = metadataList[T]{}
+	}
+	_, err = dec.Token()
+	return err
 }
 
 func (signed RootType) MarshalJSON() ([]byte, error) {
@@ -78,24 +192,11 @@ func (signed RootType) MarshalJSON() ([]byte, error) {
 
 func (signed *RootType) UnmarshalJSON(data []byte) error {
 	type Alias RootType
-	var s Alias
-	if err := unmarshalExact(data, &s); err != nil {
+	var a Alias
+	if err := unmarshalExact(data, &a, &a.UnrecognizedFields); err != nil {
 		return err
 	}
-	*signed = RootType(s)
-
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
-		return err
-	}
-	delete(dict, "_type")
-	delete(dict, "spec_version")
-	delete(dict, "consistent_snapshot")
-	delete(dict, "version")
-	delete(dict, "expires")
-	delete(dict, "keys")
-	delete(dict, "roles")
-	signed.UnrecognizedFields = dict
+	*signed = RootType(a)
 	return nil
 }
 
@@ -114,22 +215,11 @@ func (signed SnapshotType) MarshalJSON() ([]byte, error) {
 
 func (signed *SnapshotType) UnmarshalJSON(data []byte) error {
 	type Alias SnapshotType
-	var s Alias
-	if err := unmarshalExact(data, &s); err != nil {
+	var a Alias
+	if err := unmarshalExact(data, &a, &a.UnrecognizedFields); err != nil {
 		return err
 	}
-	*signed = SnapshotType(s)
-
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
-		return err
-	}
-	delete(dict, "_type")
-	delete(dict, "spec_version")
-	delete(dict, "version")
-	delete(dict, "expires")
-	delete(dict, "meta")
-	signed.UnrecognizedFields = dict
+	*signed = SnapshotType(a)
 	return nil
 }
 
@@ -148,22 +238,11 @@ func (signed TimestampType) MarshalJSON() ([]byte, error) {
 
 func (signed *TimestampType) UnmarshalJSON(data []byte) error {
 	type Alias TimestampType
-	var s Alias
-	if err := unmarshalExact(data, &s); err != nil {
+	var a Alias
+	if err := unmarshalExact(data, &a, &a.UnrecognizedFields); err != nil {
 		return err
 	}
-	*signed = TimestampType(s)
-
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
-		return err
-	}
-	delete(dict, "_type")
-	delete(dict, "spec_version")
-	delete(dict, "version")
-	delete(dict, "expires")
-	delete(dict, "meta")
-	signed.UnrecognizedFields = dict
+	*signed = TimestampType(a)
 	return nil
 }
 
@@ -185,30 +264,17 @@ func (signed TargetsType) MarshalJSON() ([]byte, error) {
 
 func (signed *TargetsType) UnmarshalJSON(data []byte) error {
 	type Alias TargetsType
-	var s Alias
-	if err := unmarshalExact(data, &s); err != nil {
+	var a Alias
+	if err := unmarshalExact(data, &a, &a.UnrecognizedFields); err != nil {
 		return err
 	}
-	*signed = TargetsType(s)
-
-	// populate the path field for each target
+	*signed = TargetsType(a)
+	// Populate the path field for each target.
 	for name, targetFile := range signed.Targets {
 		if targetFile != nil {
 			targetFile.Path = name
 		}
 	}
-
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
-		return err
-	}
-	delete(dict, "_type")
-	delete(dict, "spec_version")
-	delete(dict, "version")
-	delete(dict, "expires")
-	delete(dict, "targets")
-	delete(dict, "delegations")
-	signed.UnrecognizedFields = dict
 	return nil
 }
 
@@ -228,22 +294,14 @@ func (signed MetaFiles) MarshalJSON() ([]byte, error) {
 	return json.Marshal(dict)
 }
 
-func (signed *MetaFiles) UnmarshalJSON(data []byte) error {
-	type Alias MetaFiles
-	var s Alias
-	if err := unmarshalExact(data, &s); err != nil {
-		return err
-	}
-	*signed = MetaFiles(s)
+type metaFilesWire MetaFiles
 
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
+func (signed *MetaFiles) UnmarshalJSON(data []byte) error {
+	var a metaFilesWire
+	if err := unmarshalExact(data, &a, &a.UnrecognizedFields); err != nil {
 		return err
 	}
-	delete(dict, "length")
-	delete(dict, "hashes")
-	delete(dict, "version")
-	signed.UnrecognizedFields = dict
+	*signed = MetaFiles(a)
 	return nil
 }
 
@@ -260,22 +318,14 @@ func (signed TargetFiles) MarshalJSON() ([]byte, error) {
 	return json.Marshal(dict)
 }
 
-func (signed *TargetFiles) UnmarshalJSON(data []byte) error {
-	type Alias TargetFiles
-	var s Alias
-	if err := unmarshalExact(data, &s); err != nil {
-		return err
-	}
-	*signed = TargetFiles(s)
+type targetFilesWire TargetFiles
 
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
+func (signed *TargetFiles) UnmarshalJSON(data []byte) error {
+	var a targetFilesWire
+	if err := unmarshalExact(data, &a, &a.UnrecognizedFields); err != nil {
 		return err
 	}
-	delete(dict, "length")
-	delete(dict, "hashes")
-	delete(dict, "custom")
-	signed.UnrecognizedFields = dict
+	*signed = TargetFiles(a)
 	return nil
 }
 
@@ -290,23 +340,14 @@ func (key Key) MarshalJSON() ([]byte, error) {
 	return json.Marshal(dict)
 }
 
-func (key *Key) UnmarshalJSON(data []byte) error {
-	type Alias Key
-	var a Alias
-	if err := unmarshalExact(data, &a); err != nil {
-		return err
-	}
-	// nolint
-	*key = Key(a)
+type keyWire Key
 
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
+func (key *Key) UnmarshalJSON(data []byte) error {
+	var a keyWire
+	if err := unmarshalExact(data, &a, &a.UnrecognizedFields); err != nil {
 		return err
 	}
-	delete(dict, "keytype")
-	delete(dict, "scheme")
-	delete(dict, "keyval")
-	key.UnrecognizedFields = dict
+	*key = Key(a)
 	return nil
 }
 
@@ -323,62 +364,12 @@ func (meta Metadata[T]) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON decodes the JSON representation, including unrecognized fields.
 // Call [Metadata.Validate] before using the decoded metadata.
 func (meta *Metadata[T]) UnmarshalJSON(data []byte) error {
-	tmp := any(new(T))
-	var m map[string]any
-	if err := json.Unmarshal(data, &m); err != nil {
+	type Alias Metadata[T]
+	var a Alias
+	if err := unmarshalExact(data, &a, &a.UnrecognizedFields); err != nil {
 		return err
 	}
-	switch tmp.(type) {
-	case *RootType:
-		dict := struct {
-			Signed     RootType    `json:"signed"`
-			Signatures []Signature `json:"signatures"`
-		}{}
-		if err := unmarshalExact(data, &dict); err != nil {
-			return err
-		}
-		var i any = dict.Signed
-		meta.Signed = i.(T)
-		meta.Signatures = dict.Signatures
-	case *SnapshotType:
-		dict := struct {
-			Signed     SnapshotType `json:"signed"`
-			Signatures []Signature  `json:"signatures"`
-		}{}
-		if err := unmarshalExact(data, &dict); err != nil {
-			return err
-		}
-		var i any = dict.Signed
-		meta.Signed = i.(T)
-		meta.Signatures = dict.Signatures
-	case *TimestampType:
-		dict := struct {
-			Signed     TimestampType `json:"signed"`
-			Signatures []Signature   `json:"signatures"`
-		}{}
-		if err := unmarshalExact(data, &dict); err != nil {
-			return err
-		}
-		var i any = dict.Signed
-		meta.Signed = i.(T)
-		meta.Signatures = dict.Signatures
-	case *TargetsType:
-		dict := struct {
-			Signed     TargetsType `json:"signed"`
-			Signatures []Signature `json:"signatures"`
-		}{}
-		if err := unmarshalExact(data, &dict); err != nil {
-			return err
-		}
-		var i any = dict.Signed
-		meta.Signed = i.(T)
-		meta.Signatures = dict.Signatures
-	default:
-		return &ErrValue{Msg: "unrecognized metadata type"}
-	}
-	delete(m, "signed")
-	delete(m, "signatures")
-	meta.UnrecognizedFields = m
+	*meta = Metadata[T](a)
 	return nil
 }
 
@@ -392,21 +383,14 @@ func (s Signature) MarshalJSON() ([]byte, error) {
 	return json.Marshal(dict)
 }
 
+type signatureWire Signature
+
 func (s *Signature) UnmarshalJSON(data []byte) error {
-	type Alias Signature
-	var a Alias
-	if err := unmarshalExact(data, &a); err != nil {
+	var a signatureWire
+	if err := unmarshalExact(data, &a, &a.UnrecognizedFields); err != nil {
 		return err
 	}
 	*s = Signature(a)
-
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
-		return err
-	}
-	delete(dict, "keyid")
-	delete(dict, "sig")
-	s.UnrecognizedFields = dict
 	return nil
 }
 
@@ -419,20 +403,14 @@ func (kv KeyVal) MarshalJSON() ([]byte, error) {
 	return json.Marshal(dict)
 }
 
+type keyValWire KeyVal
+
 func (kv *KeyVal) UnmarshalJSON(data []byte) error {
-	type Alias KeyVal
-	var a Alias
-	if err := unmarshalExact(data, &a); err != nil {
+	var a keyValWire
+	if err := unmarshalExact(data, &a, &a.UnrecognizedFields); err != nil {
 		return err
 	}
 	*kv = KeyVal(a)
-
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
-		return err
-	}
-	delete(dict, "public")
-	kv.UnrecognizedFields = dict
 	return nil
 }
 
@@ -449,18 +427,10 @@ func (role Role) MarshalJSON() ([]byte, error) {
 func (role *Role) UnmarshalJSON(data []byte) error {
 	type Alias Role
 	var a Alias
-	if err := unmarshalExact(data, &a); err != nil {
+	if err := unmarshalExact(data, &a, &a.UnrecognizedFields); err != nil {
 		return err
 	}
 	*role = Role(a)
-
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
-		return err
-	}
-	delete(dict, "keyids")
-	delete(dict, "threshold")
-	role.UnrecognizedFields = dict
 	return nil
 }
 
@@ -482,19 +452,10 @@ func (d Delegations) MarshalJSON() ([]byte, error) {
 func (d *Delegations) UnmarshalJSON(data []byte) error {
 	type Alias Delegations
 	var a Alias
-	if err := unmarshalExact(data, &a); err != nil {
+	if err := unmarshalExact(data, &a, &a.UnrecognizedFields); err != nil {
 		return err
 	}
 	*d = Delegations(a)
-
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
-		return err
-	}
-	delete(dict, "keys")
-	delete(dict, "roles")
-	delete(dict, "succinct_roles")
-	d.UnrecognizedFields = dict
 	return nil
 }
 
@@ -522,22 +483,10 @@ func (role DelegatedRole) MarshalJSON() ([]byte, error) {
 func (role *DelegatedRole) UnmarshalJSON(data []byte) error {
 	type Alias DelegatedRole
 	var a Alias
-	if err := unmarshalExact(data, &a); err != nil {
+	if err := unmarshalExact(data, &a, &a.UnrecognizedFields); err != nil {
 		return err
 	}
 	*role = DelegatedRole(a)
-
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
-		return err
-	}
-	delete(dict, "name")
-	delete(dict, "keyids")
-	delete(dict, "threshold")
-	delete(dict, "terminating")
-	delete(dict, "paths")
-	delete(dict, "path_hash_prefixes")
-	role.UnrecognizedFields = dict
 	return nil
 }
 
@@ -556,20 +505,10 @@ func (role SuccinctRoles) MarshalJSON() ([]byte, error) {
 func (role *SuccinctRoles) UnmarshalJSON(data []byte) error {
 	type Alias SuccinctRoles
 	var a Alias
-	if err := unmarshalExact(data, &a); err != nil {
+	if err := unmarshalExact(data, &a, &a.UnrecognizedFields); err != nil {
 		return err
 	}
 	*role = SuccinctRoles(a)
-
-	var dict map[string]any
-	if err := json.Unmarshal(data, &dict); err != nil {
-		return err
-	}
-	delete(dict, "keyids")
-	delete(dict, "threshold")
-	delete(dict, "bit_length")
-	delete(dict, "name_prefix")
-	role.UnrecognizedFields = dict
 	return nil
 }
 
