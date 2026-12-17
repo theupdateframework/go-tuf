@@ -19,7 +19,6 @@ package fetcher
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"fmt"
 	"io"
@@ -130,44 +129,39 @@ func TestDownLoadFile(t *testing.T) {
 }
 
 func TestDownloadFile_ContentEncoding(t *testing.T) {
-	// The plain body fits in two bytes, but its gzip representation does not.
-	plain := []byte("{}")
-	var compressed bytes.Buffer
-	zw := gzip.NewWriter(&compressed)
-	_, err := zw.Write(plain)
-	assert.NoError(t, err)
-	assert.NoError(t, zw.Close())
+	for _, tc := range []struct {
+		name      string
+		encodings []string
+		rejected  string
+	}{
+		{"no encoding", nil, ""},
+		{"explicit identity", []string{"Identity"}, ""},
+		{"forced gzip", []string{"gzip"}, "gzip"},
+		{"multiple encodings", []string{"identity, br"}, "br"},
+		{"repeated header", []string{"identity", "gzip"}, "gzip"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "identity", r.Header.Get("Accept-Encoding"))
+				for _, encoding := range tc.encodings {
+					w.Header().Add("Content-Encoding", encoding)
+				}
+				_, _ = w.Write([]byte("{}"))
+			}))
+			t.Cleanup(s.Close)
 
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		encoding := r.Header.Get("Accept-Encoding")
-		assert.Equal(t, "identity", encoding)
-		if r.URL.Path == "/forced" || strings.Contains(encoding, "gzip") {
-			w.Header().Set("Content-Encoding", "gzip")
-			// Omit Content-Length so the body reader must enforce the limit.
-			w.(http.Flusher).Flush()
-			_, _ = w.Write(compressed.Bytes())
-			return
-		}
-		_, _ = w.Write(plain)
-	}))
-	t.Cleanup(s.Close)
-
-	f := NewDefaultFetcher()
-	t.Run("negotiates identity", func(t *testing.T) {
-		data, err := f.DownloadFile(s.URL, int64(len(plain)), 0)
-		assert.NoError(t, err)
-		assert.Equal(t, plain, data)
-	})
-	t.Run("forced gzip exceeds limit", func(t *testing.T) {
-		data, err := f.DownloadFileContext(t.Context(), s.URL+"/forced", int64(len(plain)))
-		assert.ErrorAs(t, err, new(*metadata.ErrDownloadLengthMismatch))
-		assert.Nil(t, data)
-	})
-	t.Run("forced gzip at limit stays encoded", func(t *testing.T) {
-		data, err := f.DownloadFile(s.URL+"/forced", int64(compressed.Len()), 0)
-		assert.NoError(t, err)
-		assert.Equal(t, compressed.Bytes(), data)
-	})
+			// The body fits the limit regardless of the advertised encoding.
+			data, err := NewDefaultFetcher().DownloadFile(s.URL, 2, 0)
+			if tc.rejected != "" {
+				assert.ErrorIs(t, err, &metadata.ErrDownload{})
+				assert.ErrorContains(t, err, `unexpected Content-Encoding "`+tc.rejected+`"`)
+				assert.Nil(t, data)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, []byte("{}"), data)
+		})
+	}
 }
 
 // TestDownLoadFile_BodyExceedsLimit covers the post-read LimitReader check
