@@ -18,6 +18,7 @@
 package metadata
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -73,6 +74,9 @@ func (signed RootType) MarshalJSON() ([]byte, error) {
 	dict["expires"] = signed.Expires
 	dict["keys"] = signed.Keys
 	dict["roles"] = signed.Roles
+	if signed.TransparencyLog != nil {
+		dict["transparency_log"] = signed.TransparencyLog
+	}
 	return json.Marshal(dict)
 }
 
@@ -95,7 +99,174 @@ func (signed *RootType) UnmarshalJSON(data []byte) error {
 	delete(dict, "expires")
 	delete(dict, "keys")
 	delete(dict, "roles")
+	delete(dict, "transparency_log")
 	signed.UnrecognizedFields = dict
+	return nil
+}
+
+func (t TransparencyLog) MarshalJSON() ([]byte, error) {
+	// The field did not decode, so it is invalid; re-emit the bytes it was
+	// loaded from so re-signing preserves it as TAP 6 requires.
+	if t.parseErr != nil {
+		return t.raw, nil
+	}
+	dict := map[string]any{}
+	if len(t.UnrecognizedFields) != 0 {
+		maps.Copy(dict, t.UnrecognizedFields)
+	}
+	// leave absent members absent, so a decoded field round-trips unchanged
+	if t.Enabled != nil {
+		dict["enabled"] = *t.Enabled
+	}
+	if t.Logs != nil {
+		dict["logs"] = t.Logs
+	}
+	if t.Submitters != nil {
+		dict["submitters"] = t.Submitters
+	}
+	return json.Marshal(dict)
+}
+
+func (t *TransparencyLog) UnmarshalJSON(data []byte) error {
+	// Deliberately never fails: a member with a wrong JSON type must not fail
+	// the whole root unmarshal, because the client has to keep the root (and
+	// keep updating root) while treating the field as invalid (TAP step after
+	// 5.3.5). The field is then re-emitted verbatim from raw.
+	raw := json.RawMessage(bytes.Clone(data))
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(data, &members); err != nil || members == nil {
+		*t = TransparencyLog{raw: raw, parseErr: &ErrValue{Msg: "transparency_log is not a JSON object"}}
+		return nil
+	}
+	type Alias TransparencyLog
+	var a Alias
+	if err := unmarshalExact(data, &a); err != nil {
+		*t = TransparencyLog{raw: raw, parseErr: err}
+		return nil
+	}
+	*t = TransparencyLog(a)
+	t.raw = raw
+
+	// json.Unmarshal into a map cannot fail here: the bytes decoded as a
+	// JSON object above
+	var dict map[string]any
+	_ = json.Unmarshal(data, &dict)
+	delete(dict, "enabled")
+	delete(dict, "logs")
+	delete(dict, "submitters")
+	t.UnrecognizedFields = dict
+	return nil
+}
+
+// ParseErr returns nil when the field decoded, and the decoding error when
+// it did not (which makes the field invalid per the TAP).
+func (t *TransparencyLog) ParseErr() error {
+	if t == nil {
+		// an absent field has not failed to decode
+		return nil
+	}
+	return t.parseErr
+}
+
+func (log Log) MarshalJSON() ([]byte, error) {
+	dict := map[string]any{}
+	if len(log.UnrecognizedFields) != 0 {
+		maps.Copy(dict, log.UnrecognizedFields)
+	}
+	// emit a member only when the log carries one: a decoded log that
+	// omits a member re-marshals without it (TAP 6)
+	if log.KindDefined() {
+		dict["kind"] = log.Kind
+	}
+	if log.Vkeys != nil || log.vkeysSet {
+		dict["vkeys"] = log.Vkeys
+	}
+	if log.Witnesses != nil || log.witnessesSet {
+		dict["witnesses"] = log.Witnesses
+	}
+	if log.WitnessThreshold != nil || log.thresholdSet {
+		dict["witness_threshold"] = log.WitnessThreshold
+	}
+	return json.Marshal(dict)
+}
+
+func (log *Log) UnmarshalJSON(data []byte) error {
+	var members map[string]json.RawMessage
+	kindSet, vkeysSet, witnessesSet, thresholdSet := false, false, false, false
+	if err := json.Unmarshal(data, &members); err == nil && members != nil {
+		_, kindSet = members["kind"]
+		_, vkeysSet = members["vkeys"]
+		_, witnessesSet = members["witnesses"]
+		_, thresholdSet = members["witness_threshold"]
+	}
+	type Alias Log
+	var a Alias
+	if err := unmarshalExact(data, &a); err != nil {
+		return err
+	}
+	*log = Log(a)
+	log.kindSet = kindSet
+	log.vkeysSet = vkeysSet
+	log.witnessesSet = witnessesSet
+	log.thresholdSet = thresholdSet
+
+	var dict map[string]any
+	if err := json.Unmarshal(data, &dict); err != nil {
+		return err
+	}
+	delete(dict, "kind")
+	delete(dict, "vkeys")
+	delete(dict, "witnesses")
+	delete(dict, "witness_threshold")
+	log.UnrecognizedFields = dict
+	return nil
+}
+
+func (w Witness) MarshalJSON() ([]byte, error) {
+	dict := map[string]any{}
+	if len(w.UnrecognizedFields) != 0 {
+		maps.Copy(dict, w.UnrecognizedFields)
+	}
+	if w.Name != "" || w.nameSet {
+		dict["name"] = w.Name
+	}
+	if w.Vkeys != nil || w.vkeysSet {
+		dict["vkeys"] = w.Vkeys
+	}
+	// monitoring_url is optional: emit it when set, and also when the
+	// decoded JSON carried it empty, so the value survives a round trip
+	if w.MonitoringURL != "" || w.monitoringURLSet {
+		dict["monitoring_url"] = w.MonitoringURL
+	}
+	return json.Marshal(dict)
+}
+
+func (w *Witness) UnmarshalJSON(data []byte) error {
+	var members map[string]json.RawMessage
+	nameSet, vkeysSet, monitoringURLSet := false, false, false
+	if err := json.Unmarshal(data, &members); err == nil && members != nil {
+		_, nameSet = members["name"]
+		_, vkeysSet = members["vkeys"]
+		_, monitoringURLSet = members["monitoring_url"]
+	}
+	type Alias Witness
+	var a Alias
+	if err := unmarshalExact(data, &a); err != nil {
+		return err
+	}
+	*w = Witness(a)
+	w.nameSet = nameSet
+	w.vkeysSet = vkeysSet
+	w.monitoringURLSet = monitoringURLSet
+
+	var dict map[string]any
+	if err := json.Unmarshal(data, &dict); err != nil {
+		return err
+	}
+	delete(dict, "name")
+	delete(dict, "vkeys")
+	delete(dict, "monitoring_url")
+	w.UnrecognizedFields = dict
 	return nil
 }
 
