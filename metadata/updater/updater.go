@@ -37,6 +37,7 @@ import (
 	"github.com/theupdateframework/go-tuf/v2/metadata"
 	"github.com/theupdateframework/go-tuf/v2/metadata/config"
 	"github.com/theupdateframework/go-tuf/v2/metadata/fetcher"
+	"github.com/theupdateframework/go-tuf/v2/metadata/tlog"
 	"github.com/theupdateframework/go-tuf/v2/metadata/trustedmetadata"
 )
 
@@ -73,6 +74,9 @@ type Updater struct {
 	// verified records, for a (role, parent) pair, the trusted copies of
 	// both for which the role passed verification by the parent
 	verified map[roleParentTuple]roleParentCopies
+	// tlogClient verifies transparency log proofs against the trusted
+	// root's configuration (see tlog.go)
+	tlogClient *tlog.Client
 }
 
 type roleParentTuple struct {
@@ -135,6 +139,14 @@ func NewContext(ctx context.Context, config *config.UpdaterConfig) (*Updater, er
 		trusted:  trustedMetadataSet, // save trusted metadata set
 		verified: map[roleParentTuple]roleParentCopies{},
 	}
+	// build the transparency-log client from the trusted root. An invalid
+	// transparency_log field does not fail construction: it is carried in
+	// the client and gates snapshot and targets use (TAP 5.3)
+	tlogClient, err := updater.newTlogClient(&trustedMetadataSet.Root.Signed)
+	if err != nil {
+		return nil, err
+	}
+	updater.tlogClient = tlogClient
 	// ensure paths exist, doesn't do anything if caching is disabled
 	err = updater.cfg.EnsurePathsExist()
 	if err != nil {
@@ -215,6 +227,11 @@ func (update *Updater) onlineRefresh(ctx context.Context) error {
 // The metadata on disk are verified against the provided root though,
 // and expiration dates are verified.
 func (update *Updater) unsafeLocalRefresh(ctx context.Context) error {
+	// snapshot and targets metadata must not be used while the trusted
+	// root's transparency_log field is invalid (TAP 5.3)
+	if err := update.tlogTrustedRootErr(); err != nil {
+		return err
+	}
 	// Root is already loaded
 	// load timestamp
 	data, err := update.loadLocalMetadata(ctx, metadata.TIMESTAMP)
@@ -231,8 +248,20 @@ func (update *Updater) unsafeLocalRefresh(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// keep the trusted snapshot aside: UpdateSnapshot installs the new one
+	// before its proof is checked, so a rejected snapshot is restored here
+	// (TAP 5.5)
+	prevSnapshot := update.trusted.Snapshot
 	_, err = update.trusted.UpdateSnapshot(data, false)
 	if err != nil {
+		return err
+	}
+	// the snapshot must be logged also when it comes from local storage
+	// (TAP 5.5); the fetcher is never used in this mode, so a missing or
+	// invalid stored proof fails the refresh
+	snapshotMeta := update.trusted.Timestamp.Signed.Meta[fmt.Sprintf("%s.json", metadata.SNAPSHOT)]
+	if err := update.verifyNewProof(ctx, metadata.SNAPSHOT, snapshotMeta.Version, data); err != nil {
+		update.trusted.Snapshot = prevSnapshot
 		return err
 	}
 
@@ -241,10 +270,20 @@ func (update *Updater) unsafeLocalRefresh(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// verify and load the new target metadata
+	// keep the trusted copy of the role aside, mirroring the online path:
+	// UpdateDelegatedTargets installs the new one before its proof is
+	// checked, so a rejected role is dropped again (TAP 5.6)
 	_, err = update.trusted.UpdateDelegatedTargets(data, metadata.TARGETS, metadata.ROOT)
 	if err != nil {
 		return err
+	}
+	// a file the snapshot does not pin by sha256 hash must be logged
+	// (TAP 5.6), also when it comes from local storage
+	if update.needsProof(metadata.TARGETS) {
+		if err := update.verifyNewProof(ctx, metadata.TARGETS, update.trusted.Targets[metadata.TARGETS].Signed.Version, data); err != nil {
+			delete(update.trusted.Targets, metadata.TARGETS)
+			return err
+		}
 	}
 
 	return nil
@@ -429,6 +468,11 @@ func (update *Updater) loadTimestamp(ctx context.Context) error {
 // loadSnapshot load local (and if needed remote) snapshot metadata
 func (update *Updater) loadSnapshot(ctx context.Context) error {
 	log := metadata.GetLogger()
+	// snapshot metadata must not be used while the trusted root's
+	// transparency_log field is invalid (TAP 5.3)
+	if err := update.tlogTrustedRootErr(); err != nil {
+		return err
+	}
 	// try to read local snapshot
 	data, ok, err := update.loadCachedMetadata(ctx, metadata.SNAPSHOT)
 	if err != nil {
@@ -452,7 +496,12 @@ func (update *Updater) loadSnapshot(ctx context.Context) error {
 		} else {
 			// this means snapshot verification/loading succeeded
 			log.Info("Local snapshot is valid: not downloading new one")
-			return nil
+			// verify the stored snapshot's proof; on failure fall through
+			// to the remote path. The local snapshot stays in the trusted
+			// set as the rollback reference (TAP 5.5)
+			if update.verifyLocalProof(ctx, metadata.SNAPSHOT, update.trusted.Snapshot.Signed.Version, data) {
+				return nil
+			}
 		}
 	}
 	// local snapshot does not exist or is invalid, update from remote
@@ -480,9 +529,19 @@ func (update *Updater) loadSnapshot(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// keep the trusted snapshot aside: UpdateSnapshot installs the new one
+	// before its proof is checked, so an unlogged snapshot is removed again
+	// (TAP 5.5)
+	prevSnapshot := update.trusted.Snapshot
 	// verify and load the new snapshot
 	_, err = update.trusted.UpdateSnapshot(data, false)
 	if err != nil {
+		return err
+	}
+	// the snapshot must be logged before it is cached, so an unlogged
+	// snapshot is never persisted or used (TAP 5.5)
+	if err := update.verifyNewProof(ctx, metadata.SNAPSHOT, snapshotMeta.Version, data); err != nil {
+		update.trusted.Snapshot = prevSnapshot
 		return err
 	}
 	// persist the new snapshot
@@ -540,6 +599,11 @@ func (update *Updater) cachedTargets(roleName, parentName string) (*metadata.Met
 // loadTargets load local (and if needed remote) metadata for roleName
 func (update *Updater) loadTargets(ctx context.Context, roleName, parentName string) (*metadata.Metadata[metadata.TargetsType], error) {
 	log := metadata.GetLogger()
+	// targets metadata must not be used while the trusted root's
+	// transparency_log field is invalid (TAP 5.3)
+	if err := update.tlogTrustedRootErr(); err != nil {
+		return nil, err
+	}
 	if parentName == metadata.ROOT {
 		if roleName != metadata.TARGETS {
 			return nil, &metadata.ErrValue{Msg: fmt.Sprintf("expected role %s when delegator is %s, got %q", metadata.TARGETS, metadata.ROOT, roleName)}
@@ -576,8 +640,15 @@ func (update *Updater) loadTargets(ctx context.Context, roleName, parentName str
 		} else {
 			// this means targets verification/loading succeeded
 			log.Info("Local role is valid: not downloading new one", "role", roleName)
-			update.markVerified(roleName, parentName)
-			return delegatedTargets, nil
+			if !update.needsProof(roleName) || update.verifyLocalProof(ctx, roleName, delegatedTargets.Signed.Version, data) {
+				update.markVerified(roleName, parentName)
+				return delegatedTargets, nil
+			}
+			// the stored proof failed: treat the stored file as absent and
+			// fetch it again (TAP 5.6). The loaded copy is dropped so it
+			// cannot be used until a verified one replaces it
+			delete(update.trusted.Targets, roleName)
+			log.Info("Local role is not logged", "role", roleName)
 		}
 	}
 	// local "roleName" does not exist or is invalid, update from remote
@@ -609,6 +680,16 @@ func (update *Updater) loadTargets(ctx context.Context, roleName, parentName str
 	delegatedTargets, err := update.trusted.UpdateDelegatedTargets(data, roleName, parentName)
 	if err != nil {
 		return nil, err
+	}
+	// a file the snapshot does not pin by sha256 hash must be logged
+	// before it is marked verified and cached (TAP 5.6)
+	if update.needsProof(roleName) {
+		if err := update.verifyNewProof(ctx, roleName, delegatedTargets.Signed.Version, data); err != nil {
+			// the unlogged copy was loaded into the trusted set: drop it
+			// again so nothing uses it
+			delete(update.trusted.Targets, roleName)
+			return nil, err
+		}
 	}
 	update.markVerified(roleName, parentName)
 	// persist the new target metadata
@@ -644,10 +725,31 @@ func (update *Updater) loadRoot(ctx context.Context) error {
 			// some other error occurred
 			return err
 		} else {
+			// keep the trusted root aside: UpdateRoot replaces it before the
+			// transparency_log field of the new root can be checked, so a
+			// rejected root is restored below (TAP 5.3, step after 5.3.5)
+			prevRoot := update.trusted.Root
 			// downloading root metadata succeeded, so let's try to verify and load it
 			_, err = update.trusted.UpdateRoot(data)
 			if err != nil {
 				return err
+			}
+			// a new root must not drop the field or carry an invalid one
+			if update.tlogClient != nil {
+				if err := update.tlogClient.CheckNewRoot(&prevRoot.Signed, &update.trusted.Root.Signed); err != nil {
+					// discard the new version and abort the cycle: the
+					// client retries the same version on the next cycle
+					update.trusted.Root = prevRoot
+					return err
+				}
+				if err := update.tlogClient.AdoptRoot(&update.trusted.Root.Signed); err != nil {
+					update.trusted.Root = prevRoot
+					return err
+				}
+				// the new root may verify proofs under another
+				// transparency_log configuration, so no recorded
+				// verification survives it
+				update.verified = map[roleParentTuple]roleParentCopies{}
 			}
 			// persist root metadata to disk
 			err = update.persistMetadata(ctx, metadata.ROOT, data)
@@ -700,6 +802,15 @@ func (update *Updater) preOrderDepthFirstWalk(ctx context.Context, targetFilePat
 		// its targets, delegations, and child roles can be inspected
 		targets, err := update.loadTargets(ctx, delegation.Role, delegation.Parent)
 		if err != nil {
+			// a delegated role that is not logged cannot be validated: end
+			// the search and report that the target is not found (TAP
+			// 5.6.7). The top-level targets role is not a delegation, so
+			// its failure is an error, not a not-found answer.
+			if errors.Is(err, tlog.ErrNotLogged) && delegation.Parent != metadata.ROOT {
+				log.Info("Delegated role is not logged", "role", delegation.Role)
+				delegationsToVisit = nil
+				break
+			}
 			return nil, err
 		}
 		target, ok := targets.Signed.Targets[targetFilePath]
@@ -745,6 +856,20 @@ func (update *Updater) preOrderDepthFirstWalk(ctx context.Context, targetFilePat
 	return nil, fmt.Errorf("target %s not found", targetFilePath)
 }
 
+// tlogTrustedRootErr is the TAP 5.3 gate: snapshot and targets metadata
+// must not be used while the trusted root's transparency_log field is
+// invalid. It is a no-op without a client (no logging support compiled
+// into the trusted root's updater wiring).
+func (update *Updater) tlogTrustedRootErr() error {
+	if update.tlogClient == nil {
+		return nil
+	}
+	if err := update.tlogClient.TrustedRootErr(); err != nil {
+		return fmt.Errorf("TAP step 5.3 (trusted-root gate): %w", err)
+	}
+	return nil
+}
+
 // localMetadataPath returns the on-disk path of the cached metadata for
 // roleName. The role name is URL-path-escaped before it is used as a path
 // component, so a delegated role name cannot escape LocalMetadataDir. This is
@@ -754,23 +879,12 @@ func (update *Updater) localMetadataPath(roleName string) string {
 	return filepath.Join(update.cfg.LocalMetadataDir, fmt.Sprintf("%s.json", url.PathEscape(roleName)))
 }
 
-// persistMetadata writes metadata to disk atomically to avoid data loss
-func (update *Updater) persistMetadata(ctx context.Context, roleName string, data []byte) error {
+// writeFileAtomic writes data to name through a temporary file in dir,
+// renamed into place, so a reader never sees a partial file.
+func writeFileAtomic(dir, name string, data []byte) error {
 	log := metadata.GetLogger()
-	// do not persist the metadata if we have disabled local caching
-	if update.cfg.DisableLocalCache {
-		return nil
-	}
-	if update.cfg.MetadataStore != nil {
-		if err := checkContext(ctx); err != nil {
-			return err
-		}
-		return update.cfg.MetadataStore.Persist(ctx, roleName, data)
-	}
-	// caching enabled, proceed with persisting the metadata locally
-	fileName := update.localMetadataPath(roleName)
 	// create a temporary file
-	file, err := os.CreateTemp(update.cfg.LocalMetadataDir, "tuf_tmp")
+	file, err := os.CreateTemp(dir, "tuf_tmp")
 	if err != nil {
 		return err
 	}
@@ -803,8 +917,24 @@ func (update *Updater) persistMetadata(ctx context.Context, roleName string, dat
 		return err
 	}
 	// if all okay, rename the temporary file to the desired one
-	err = os.Rename(file.Name(), fileName)
-	if err != nil {
+	return os.Rename(file.Name(), name)
+}
+
+// persistMetadata writes metadata to disk atomically to avoid data loss
+func (update *Updater) persistMetadata(ctx context.Context, roleName string, data []byte) error {
+	// do not persist the metadata if we have disabled local caching
+	if update.cfg.DisableLocalCache {
+		return nil
+	}
+	if update.cfg.MetadataStore != nil {
+		if err := checkContext(ctx); err != nil {
+			return err
+		}
+		return update.cfg.MetadataStore.Persist(ctx, roleName, data)
+	}
+	// caching enabled, proceed with persisting the metadata locally
+	fileName := update.localMetadataPath(roleName)
+	if err := writeFileAtomic(update.cfg.LocalMetadataDir, fileName, data); err != nil {
 		return err
 	}
 	read, err := os.ReadFile(fileName)

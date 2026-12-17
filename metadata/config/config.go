@@ -61,6 +61,13 @@ type UpdaterConfig struct {
 	TimestampMaxLength int64
 	SnapshotMaxLength  int64
 	TargetsMaxLength   int64
+	// TransparencyProofMaxBytes bounds the download of
+	// tlog/<hex>.tlog-proof files (the TAP's P). Zero means 64 KiB.
+	TransparencyProofMaxBytes int64
+	// TransparencyRejectFutureCosignatures makes the proof verifier reject
+	// a cosignature timestamp later than now plus a small allowance, which
+	// the TAP lets a client do.
+	TransparencyRejectFutureCosignatures bool
 	// Updater configuration
 	Fetcher               fetcher.Fetcher
 	LocalTrustedRoot      []byte

@@ -69,7 +69,65 @@ type RootType struct {
 	Expires            time.Time        `json:"expires"`
 	Keys               map[string]*Key  `json:"keys"`
 	Roles              map[string]*Role `json:"roles"`
+	TransparencyLog    *TransparencyLog `json:"transparency_log,omitempty"`
 	UnrecognizedFields map[string]any   `json:"-"`
+}
+
+// TransparencyLog represents the transparency_log field of root metadata
+// (TAP "Transparency logging of metadata").
+type TransparencyLog struct {
+	Enabled            *bool          `json:"enabled"`
+	Logs               []Log          `json:"logs,omitempty"`
+	Submitters         []*Key         `json:"submitters,omitempty"`
+	UnrecognizedFields map[string]any `json:"-"`
+
+	// raw and parseErr are set when the field as a whole does not decode:
+	// the field is then invalid, but the root must still load so the client
+	// can reject it in the TAP step after 5.3.5. MarshalJSON emits raw
+	// verbatim, so re-signing preserves the field as section 4 requires.
+	raw      json.RawMessage
+	parseErr error
+}
+
+// Log is one transparency log listed in the transparency_log field.
+type Log struct {
+	Kind               string         `json:"kind"`
+	Vkeys              []string       `json:"vkeys"`
+	Witnesses          []Witness      `json:"witnesses"`
+	WitnessThreshold   *int64         `json:"witness_threshold"`
+	UnrecognizedFields map[string]any `json:"-"`
+
+	// kindSet records that the JSON carried a kind member: rule 4 rejects
+	// a missing kind, while a present-but-empty kind is a valid field
+	// whose kind is then unsupported. Go-constructed logs keep working
+	// through Kind != "". The other set flags keep an absent member
+	// absent through a round trip, so a log that fails a validity rule
+	// re-signs without invented members (TAP 6).
+	kindSet      bool
+	vkeysSet     bool
+	witnessesSet bool
+	thresholdSet bool
+}
+
+// KindDefined reports whether the log has a kind: either the JSON carried
+// a kind member, or the log was built in Go with one set.
+func (log *Log) KindDefined() bool {
+	return log.kindSet || log.Kind != ""
+}
+
+// Witness is one witness of one log listed in the transparency_log field.
+type Witness struct {
+	Name               string         `json:"name"`
+	Vkeys              []string       `json:"vkeys"`
+	MonitoringURL      string         `json:"monitoring_url,omitempty"`
+	UnrecognizedFields map[string]any `json:"-"`
+
+	// monitoringURLSet records that the JSON carried a monitoring_url
+	// member, so an empty URL survives a decode/marshal round trip.
+	// nameSet and vkeysSet keep absent members absent the same way.
+	monitoringURLSet bool
+	nameSet          bool
+	vkeysSet         bool
 }
 
 // SnapshotType represents the Signed portion of a snapshot metadata
