@@ -128,6 +128,42 @@ func TestDownLoadFile(t *testing.T) {
 	}
 }
 
+func TestDownloadFile_ContentEncoding(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		encodings []string
+		rejected  string
+	}{
+		{"no encoding", nil, ""},
+		{"explicit identity", []string{"Identity"}, ""},
+		{"forced gzip", []string{"gzip"}, "gzip"},
+		{"multiple encodings", []string{"identity, br"}, "br"},
+		{"repeated header", []string{"identity", "gzip"}, "gzip"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "identity", r.Header.Get("Accept-Encoding"))
+				for _, encoding := range tc.encodings {
+					w.Header().Add("Content-Encoding", encoding)
+				}
+				_, _ = w.Write([]byte("{}"))
+			}))
+			t.Cleanup(s.Close)
+
+			// The body fits the limit regardless of the advertised encoding.
+			data, err := NewDefaultFetcher().DownloadFile(s.URL, 2, 0)
+			if tc.rejected != "" {
+				assert.ErrorIs(t, err, &metadata.ErrDownload{})
+				assert.ErrorContains(t, err, `unexpected Content-Encoding "`+tc.rejected+`"`)
+				assert.Nil(t, data)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, []byte("{}"), data)
+		})
+	}
+}
+
 // TestDownLoadFile_BodyExceedsLimit covers the post-read LimitReader check
 // in DownloadFile: a server that omits Content-Length but returns a body
 // larger than maxLength must trip ErrDownloadLengthMismatch.

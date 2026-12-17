@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cenkalti/backoff/v5"
@@ -55,7 +56,8 @@ type ContextFetcher interface {
 	DownloadFileContext(ctx context.Context, urlPath string, maxLength int64) ([]byte, error)
 }
 
-// DefaultFetcher implements Fetcher and ContextFetcher
+// DefaultFetcher implements Fetcher and ContextFetcher. It requests identity
+// encoding and rejects responses that specify any other content encoding.
 type DefaultFetcher struct {
 	//  httpClient configuration
 	httpUserAgent string
@@ -88,6 +90,10 @@ func (d *DefaultFetcher) DownloadFileContext(ctx context.Context, urlPath string
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// Prevent net/http from transparently decoding gzip before the limit
+	// is applied. A decoder can consume more input than it returns.
+	req.Header.Set("Accept-Encoding", "identity")
+
 	// Use in case of multiple sessions.
 	if d.httpUserAgent != "" {
 		req.Header.Set("User-Agent", d.httpUserAgent)
@@ -108,6 +114,14 @@ func (d *DefaultFetcher) DownloadFileContext(ctx context.Context, urlPath string
 		// Handle HTTP status codes.
 		if res.StatusCode != http.StatusOK {
 			return nil, &metadata.ErrDownloadHTTP{StatusCode: res.StatusCode, URL: urlPath}
+		}
+		for _, value := range res.Header.Values("Content-Encoding") {
+			for coding := range strings.SplitSeq(value, ",") {
+				coding = strings.TrimSpace(coding)
+				if coding != "" && !strings.EqualFold(coding, "identity") {
+					return nil, &metadata.ErrDownload{Msg: fmt.Sprintf("unexpected Content-Encoding %q, expected identity", coding)}
+				}
+			}
 		}
 		var length int64
 		// Get content length from header (might not be accurate, -1 or not set).
