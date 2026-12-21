@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -146,6 +147,17 @@ func TestDownLoadFile_BodyExceedsLimit(t *testing.T) {
 	_, err := f.DownloadFile(s.URL, 10, 0)
 	assert.ErrorAs(t, err, new(*metadata.ErrDownloadLengthMismatch))
 	assert.ErrorContains(t, err, "length 11 is larger than expected 10")
+}
+
+// TestDownLoadFile_MaxInt64Limit checks that math.MaxInt64 can be used as
+// maxLength: reading maxLength+1 bytes must not overflow into a negative
+// limit that makes the LimitReader return an empty body.
+func TestDownLoadFile_MaxInt64Limit(t *testing.T) {
+	s := newRootServer(t)
+
+	data, err := NewDefaultFetcher().DownloadFile(s.URL+"/1.root.json", math.MaxInt64, 0)
+	assert.NoError(t, err)
+	assert.Equal(t, sampleRootData, data)
 }
 
 // MockHTTPClient is a mock implementation of httpClient
