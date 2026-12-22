@@ -22,9 +22,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -160,6 +162,35 @@ func TestDownloadFile_ContentEncoding(t *testing.T) {
 			}
 			assert.NoError(t, err)
 			assert.Equal(t, []byte("{}"), data)
+		})
+	}
+}
+
+// TestDownloadFile_MaxInt64Limit checks that a maxLength of math.MaxInt64 does
+// not overflow the read limit and silently return an empty body.
+func TestDownloadFile_MaxInt64Limit(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		contentLength bool
+	}{
+		{"with Content-Length", true},
+		{"without Content-Length", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"signed":{}}`)
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.contentLength {
+					w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+				} else {
+					w.Header().Set("Transfer-Encoding", "chunked")
+				}
+				_, _ = w.Write(body)
+			}))
+			t.Cleanup(s.Close)
+
+			data, err := NewDefaultFetcher().DownloadFile(s.URL, math.MaxInt64, 0)
+			assert.NoError(t, err)
+			assert.Equal(t, body, data)
 		})
 	}
 }

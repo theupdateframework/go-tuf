@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -138,8 +139,14 @@ func (d *DefaultFetcher) DownloadFileContext(ctx context.Context, urlPath string
 		// Although the size has been checked above, use a LimitReader in case
 		// the reported size is inaccurate, or size is -1 which indicates an
 		// unknown length. We read maxLength + 1 in order to check if the read data
-		// surpassed our set limit.
-		data, err := io.ReadAll(io.LimitReader(res.Body, maxLength+1))
+		// surpassed our set limit. maxLength + 1 would overflow for
+		// math.MaxInt64 and make LimitReader return no data, so read up to
+		// maxLength instead: no body can be longer than that anyway.
+		readLimit := maxLength
+		if maxLength < math.MaxInt64 {
+			readLimit = maxLength + 1
+		}
+		data, err := io.ReadAll(io.LimitReader(res.Body, readLimit))
 		if err != nil {
 			return nil, err
 		}
