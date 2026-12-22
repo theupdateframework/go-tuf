@@ -9,6 +9,9 @@ software updates. Recently, a security assessment conducted by X41 D-Sec GmbH un
 security-related findings in go-tuf. The following blog post provides a concise overview of the
 assessment's key findings and recommendations.
 
+The full report is published by X41 D-Sec GmbH at
+<https://x41-dsec.de/static/reports/X41-go-tuf-Audit-2023-Final-Report-PUBLIC.pdf>.
+
 The assessment identified two vulnerabilities of medium and low severity in go-tuf, along with
 four additional issues without immediate security implications. Even though there are no
 high-severity issues, these vulnerabilities still pose risks in update integrity and local file
