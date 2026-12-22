@@ -59,22 +59,16 @@ jobs:
           flag-name: Go-${{ matrix.go-version }}
           parallel: true
 
-  checks:
-    strategy:
-      fail-fast: false # Keep running if one leg fails.
-      matrix:
-        go-version: ${{ fromJSON(needs.get-go-versions.outputs.matrix) }}
+  govulncheck:
     runs-on: ubuntu-latest
-    needs: get-go-versions
     steps:
-      - uses: actions/setup-go@0c52d547c9bc32b1aa3301fd7a9cb496313a4491
-        with:
-          go-version: ${{ matrix.go-version }}
-      - uses: actions/checkout@v4
+      # The action installs govulncheck@latest, which needs a recent Go,
+      # so run it once on the latest stable release (as master does)
+      # instead of on every Go version in the matrix.
       - name: govulncheck
         uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
         with:
-          go-version-input: ${{ matrix.go-version }}
+          go-version-input: stable
           go-package: ./...
           # JSON output always exits 0, so the job reports findings without
           # failing on known vulnerabilities in the legacy module's deps.
