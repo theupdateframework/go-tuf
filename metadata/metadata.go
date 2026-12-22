@@ -1252,18 +1252,22 @@ func ValidateDelegatedRoleName(name string) error {
 	return nil
 }
 
+// Inspect only the two wire fields whose presence matters here. Leave the
+// contents of the role, signatures and extensions to the metadata decoder.
 func checkSignedEnvelope(data []byte) error {
-	var m map[string]any
-	if err := json.Unmarshal(data, &m); err != nil {
+	var envelope, signed map[string]json.RawMessage
+	if err := json.Unmarshal(data, &envelope); err != nil {
 		return err
 	}
-	signed, ok := m["signed"].(map[string]any)
-	if !ok {
+	raw := envelope["signed"]
+	if len(raw) == 0 || raw[0] != '{' {
 		return &ErrValue{Msg: "metadata 'signed' field is missing or not an object"}
 	}
-	if _, ok := signed["_type"].(string); !ok {
+	if err := json.Unmarshal(raw, &signed); err != nil {
+		return err
+	}
+	if typ := signed["_type"]; len(typ) == 0 || typ[0] != '"' {
 		return &ErrValue{Msg: "no _type found in signed"}
 	}
-
 	return nil
 }
