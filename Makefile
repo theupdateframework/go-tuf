@@ -72,9 +72,9 @@ test-bench:
 # conformance section
 #####################
 
-# Build the tuf-conformance client-under-test binary. It goes next to its
-# expected-failures list (.github/scripts/tuf-conformance-client.xfails),
-# because the suite looks that file up beside the entrypoint.
+# Build the tuf-conformance client-under-test binary. It goes in .github/scripts
+# because the suite looks for an optional expected-failures list
+# (tuf-conformance-client.xfails) beside the entrypoint.
 CONFORMANCE_CLIENT := .github/scripts/tuf-conformance-client
 .PHONY: build-conformance-client
 build-conformance-client:

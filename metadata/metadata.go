@@ -326,8 +326,10 @@ func verifySignature(key *Key, publicKey crypto.PublicKey, payload, sig []byte) 
 		switch key.Scheme {
 		case KeySchemeECDSA_SHA2_P256:
 			hashFunc = crypto.SHA256
-		case KeySchemeECDSA_SHA2_P384:
+		case KeySchemeECDSA_SHA2_P384, KeySchemeRSASSA_PSS_SHA384:
 			hashFunc = crypto.SHA384
+		case KeySchemeRSASSA_PSS_SHA512:
+			hashFunc = crypto.SHA512
 		default:
 			hashFunc = crypto.SHA256
 		}
@@ -344,7 +346,7 @@ func verifySignature(key *Key, publicKey crypto.PublicKey, payload, sig []byte) 
 		if !ok {
 			return false, &ErrType{Msg: "failed to convert public key to RSA PSS key"}
 		}
-		verifier, err = signature.LoadRSAPSSVerifier(publicKeyRSAPSS, hashFunc, &rsa.PSSOptions{Hash: crypto.SHA256})
+		verifier, err = signature.LoadRSAPSSVerifier(publicKeyRSAPSS, hashFunc, &rsa.PSSOptions{Hash: hashFunc})
 	} else {
 		// Load a verifier for ed25519, ecdsa, and ml-dsa
 		verifier, err = signature.LoadVerifier(publicKey, hashFunc)
