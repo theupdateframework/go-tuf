@@ -291,7 +291,7 @@ func (rs *RepositorySimulator) DownloadFile(urlPath string, maxLength int64, _ t
 	if err != nil {
 		return data, err
 	}
-	if len(data) > int(maxLength) {
+	if int64(len(data)) > maxLength {
 		err = &metadata.ErrDownloadLengthMismatch{
 			Msg: fmt.Sprintf("Downloaded %d bytes exceeding the maximum allowed length of %d", len(data), maxLength),
 		}
