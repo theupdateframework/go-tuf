@@ -21,9 +21,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cenkalti/backoff/v5"
@@ -55,7 +57,8 @@ type ContextFetcher interface {
 	DownloadFileContext(ctx context.Context, urlPath string, maxLength int64) ([]byte, error)
 }
 
-// DefaultFetcher implements Fetcher and ContextFetcher
+// DefaultFetcher implements Fetcher and ContextFetcher. It requests identity
+// encoding and rejects responses that specify any other content encoding.
 type DefaultFetcher struct {
 	//  httpClient configuration
 	httpUserAgent string
@@ -88,6 +91,10 @@ func (d *DefaultFetcher) DownloadFileContext(ctx context.Context, urlPath string
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// Prevent net/http from transparently decoding gzip before the limit
+	// is applied. A decoder can consume more input than it returns.
+	req.Header.Set("Accept-Encoding", "identity")
+
 	// Use in case of multiple sessions.
 	if d.httpUserAgent != "" {
 		req.Header.Set("User-Agent", d.httpUserAgent)
@@ -109,6 +116,14 @@ func (d *DefaultFetcher) DownloadFileContext(ctx context.Context, urlPath string
 		if res.StatusCode != http.StatusOK {
 			return nil, &metadata.ErrDownloadHTTP{StatusCode: res.StatusCode, URL: urlPath}
 		}
+		for _, value := range res.Header.Values("Content-Encoding") {
+			for coding := range strings.SplitSeq(value, ",") {
+				coding = strings.TrimSpace(coding)
+				if coding != "" && !strings.EqualFold(coding, "identity") {
+					return nil, &metadata.ErrDownload{Msg: fmt.Sprintf("unexpected Content-Encoding %q, expected identity", coding)}
+				}
+			}
+		}
 		var length int64
 		// Get content length from header (might not be accurate, -1 or not set).
 		if header := res.Header.Get("Content-Length"); header != "" {
@@ -124,8 +139,14 @@ func (d *DefaultFetcher) DownloadFileContext(ctx context.Context, urlPath string
 		// Although the size has been checked above, use a LimitReader in case
 		// the reported size is inaccurate, or size is -1 which indicates an
 		// unknown length. We read maxLength + 1 in order to check if the read data
-		// surpassed our set limit.
-		data, err := io.ReadAll(io.LimitReader(res.Body, maxLength+1))
+		// surpassed our set limit. maxLength + 1 would overflow for
+		// math.MaxInt64 and make LimitReader return no data, so read up to
+		// maxLength instead: no body can be longer than that anyway.
+		readLimit := maxLength
+		if maxLength < math.MaxInt64 {
+			readLimit = maxLength + 1
+		}
+		data, err := io.ReadAll(io.LimitReader(res.Body, readLimit))
 		if err != nil {
 			return nil, err
 		}
