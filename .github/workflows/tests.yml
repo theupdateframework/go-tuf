@@ -18,6 +18,14 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         go-version: ${{ fromJSON(needs.get-go-versions.outputs.matrix) }}
+        # The current macOS runners' dyld refuses binaries without an
+        # LC_UUID load command, which the Go 1.21 and 1.22 linkers don't
+        # emit, so every test binary aborts there.
+        exclude:
+          - os: macos-latest
+            go-version: "1.21"
+          - os: macos-latest
+            go-version: "1.22"
     runs-on: ${{ matrix.os }}
     needs: get-go-versions
     steps:
@@ -51,24 +59,35 @@ jobs:
           flag-name: Go-${{ matrix.go-version }}
           parallel: true
 
-  checks:
-    strategy:
-      matrix:
-        go-version: ${{ fromJSON(needs.get-go-versions.outputs.matrix) }}
+  govulncheck:
     runs-on: ubuntu-latest
-    needs: get-go-versions
     steps:
+      # The action installs govulncheck@latest, which needs a recent Go,
+      # so run it once on the latest stable release (as master does)
+      # instead of on every Go version in the matrix.
+      - name: govulncheck
+        uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
+        with:
+          go-version-input: stable
+          go-package: ./...
+          # JSON output always exits 0, so the job reports findings without
+          # failing on known vulnerabilities in the legacy module's deps.
+          output-format: json
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Lint once, with the Go release golangci-lint below is built with.
+      # Bump the two together.
       - uses: actions/setup-go@0c52d547c9bc32b1aa3301fd7a9cb496313a4491
         with:
-          go-version: ${{ matrix.go-version }}
-      - uses: actions/checkout@v4
+          go-version: "1.27"
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@3a919529898de77ec3da873e3063ca4b10e7f5cc
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
-          version: v1.55.2 # has to be pinned and thus manually updated due to https://github.com/golangci/golangci-lint-action/blob/6a290f7d5d488e1e423b0b37fe802c822ca2c08c/README.md?plain=1#L108
+          version: v2.16.0
           args: --timeout 5m --verbose
-      - name: govulncheck
-        uses: golang/govulncheck-action@v1
-        with:
-          go-version-input: ${{ matrix.go-version }}
-          go-package: -json ./...
+          # Skip config schema verification: it fetches the JSON schema from
+          # golangci-lint.run at runtime and flakes on network timeouts.
+          verify: false
