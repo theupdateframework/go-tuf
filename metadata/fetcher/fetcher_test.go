@@ -22,9 +22,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -124,6 +126,71 @@ func TestDownLoadFile(t *testing.T) {
 				return
 			}
 			assert.IsTypef(t, tt.wantErr, err, "expected %v but got %v", tt.wantErr, err)
+		})
+	}
+}
+
+func TestDownloadFile_ContentEncoding(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		encodings []string
+		rejected  string
+	}{
+		{"no encoding", nil, ""},
+		{"explicit identity", []string{"Identity"}, ""},
+		{"forced gzip", []string{"gzip"}, "gzip"},
+		{"multiple encodings", []string{"identity, br"}, "br"},
+		{"repeated header", []string{"identity", "gzip"}, "gzip"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "identity", r.Header.Get("Accept-Encoding"))
+				for _, encoding := range tc.encodings {
+					w.Header().Add("Content-Encoding", encoding)
+				}
+				_, _ = w.Write([]byte("{}"))
+			}))
+			t.Cleanup(s.Close)
+
+			// The body fits the limit regardless of the advertised encoding.
+			data, err := NewDefaultFetcher().DownloadFile(s.URL, 2, 0)
+			if tc.rejected != "" {
+				assert.ErrorIs(t, err, &metadata.ErrDownload{})
+				assert.ErrorContains(t, err, `unexpected Content-Encoding "`+tc.rejected+`"`)
+				assert.Nil(t, data)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, []byte("{}"), data)
+		})
+	}
+}
+
+// TestDownloadFile_MaxInt64Limit checks that a maxLength of math.MaxInt64 does
+// not overflow the read limit and silently return an empty body.
+func TestDownloadFile_MaxInt64Limit(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		contentLength bool
+	}{
+		{"with Content-Length", true},
+		{"without Content-Length", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"signed":{}}`)
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.contentLength {
+					w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+				} else {
+					w.Header().Set("Transfer-Encoding", "chunked")
+				}
+				_, _ = w.Write(body)
+			}))
+			t.Cleanup(s.Close)
+
+			data, err := NewDefaultFetcher().DownloadFile(s.URL, math.MaxInt64, 0)
+			assert.NoError(t, err)
+			assert.Equal(t, body, data)
 		})
 	}
 }

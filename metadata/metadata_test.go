@@ -3074,6 +3074,24 @@ func TestGetRolesInSuccinctRoles(t *testing.T) {
 	}
 }
 
+func TestSuccinctRolesLastBin(t *testing.T) {
+	// The last bin of the largest valid bit_length must be recognized, also
+	// where an int has 32 bits.
+	for _, tt := range []struct {
+		bitLength int
+		lastBin   string
+	}{
+		{8, "ff"},
+		{16, "ffff"},
+		{31, "7fffffff"},
+		{32, "ffffffff"},
+	} {
+		role := &SuccinctRoles{KeyIDs: []string{}, Threshold: 1, BitLength: tt.bitLength, NamePrefix: "bin"}
+		assert.True(t, role.IsDelegatedRole("bin-"+tt.lastBin), "bit_length %d", tt.bitLength)
+		assert.False(t, role.IsDelegatedRole("bin-"+tt.lastBin+"0"), "bit_length %d", tt.bitLength)
+	}
+}
+
 func TestSuccinctRolesBitLengthValidation(t *testing.T) {
 	tests := []struct {
 		name      string
