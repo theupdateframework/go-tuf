@@ -1,17 +1,43 @@
+version: "2"
 linters:
-  disable-all: true
+  default: none
   enable:
-    - staticcheck
-    - gofmt
-    - govet
-    - gosimple
-    - unused
-    - typecheck
     - forbidigo
-issues:
-  exclude-rules:
-    # Every package in this legacy module is deprecated in favour of
-    # go-tuf/v2, so don't report the module's packages importing each other.
-    - linters:
-        - staticcheck
-      text: '^SA1019: "github\.com/theupdateframework/go-tuf[/"]'
+    - govet
+    - staticcheck
+    - unused
+  settings:
+    staticcheck:
+      # golangci-lint v2 merged gosimple and stylecheck into staticcheck.
+      # Keep the v1 scope (staticcheck + gosimple) and leave out the
+      # stylecheck (ST) and quickfix (QF) checks.
+      checks:
+        - all
+        - -ST*
+        - -QF*
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    rules:
+      # Every package in this legacy module is deprecated in favour of
+      # go-tuf/v2, so don't report the module's packages importing each other.
+      - linters:
+          - staticcheck
+        text: '^SA1019: "?github\.com/theupdateframework/go-tuf[/" ]'
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
+formatters:
+  enable:
+    - gofmt
+  exclusions:
+    generated: lax
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
