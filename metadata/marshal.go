@@ -60,8 +60,13 @@ func unmarshalExact(data []byte, dst any, unknown *map[string]any) error {
 				break
 			}
 		}
+		// Keep numbers as json.Number: float64 cannot hold every integer
+		// above 2^53, and an extension is part of the bytes a signature is
+		// verified against, so its value must not change.
 		var value any
-		if err := json.Unmarshal(raw, &value); err != nil {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&value); err != nil {
 			return err
 		}
 		(*unknown)[name] = value
