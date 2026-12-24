@@ -22,6 +22,8 @@ import (
 	"crypto/sha512"
 	"encoding/hex"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -190,4 +192,42 @@ func TestDownloadTargetHashPrefixSplitsOnForwardSlashOnly(t *testing.T) {
 			assert.Equal(t, []string{tt.wantURL}, rec.urls)
 		})
 	}
+}
+
+func TestDownloadTargetWithoutLocalTargetsDir(t *testing.T) {
+	// LocalTargetsDir is only needed to derive a default file path, so an
+	// Updater that is always given the path to write a target to can leave it
+	// unset while still caching metadata in LocalMetadataDir
+	repo := simulator.NewTestRepository(t)
+
+	updaterConfig, err := repo.GetUpdaterConfig()
+	require.NoError(t, err)
+	updaterConfig.LocalTargetsDir = ""
+	updater, err := New(updaterConfig)
+	require.NoError(t, err)
+	require.NoError(t, updater.Refresh())
+
+	content := []byte("target content")
+	digest := sha256.Sum256(content)
+	targetFile := &metadata.TargetFiles{
+		Length: int64(len(content)),
+		Hashes: metadata.Hashes{"sha256": digest[:]},
+		Path:   "file.txt",
+	}
+	updaterConfig.Fetcher = &urlRecordingFetcher{data: content}
+
+	// an explicit file path is all that is needed to download the target
+	filePath := filepath.Join(t.TempDir(), "file.txt")
+	gotPath, gotContent, err := updater.DownloadTarget(targetFile, filePath, "https://example.com/targets")
+	require.NoError(t, err)
+	assert.Equal(t, filePath, gotPath)
+	assert.Equal(t, content, gotContent)
+	written, err := os.ReadFile(filePath)
+	require.NoError(t, err)
+	assert.Equal(t, content, written)
+
+	// without a file path there is no directory to derive one from
+	_, _, err = updater.DownloadTarget(targetFile, "", "https://example.com/targets")
+	assert.ErrorIs(t, err, &metadata.ErrValue{})
+	assert.ErrorContains(t, err, "LocalTargetsDir must be set if filepath is not given")
 }
