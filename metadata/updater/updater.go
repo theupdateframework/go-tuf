@@ -857,8 +857,100 @@ func (update *Updater) generateTargetFilePath(tf *metadata.TargetFiles) (string,
 	if update.cfg.LocalTargetsDir == "" && !update.cfg.DisableLocalCache {
 		return "", &metadata.ErrValue{Msg: "LocalTargetsDir must be set if filepath is not given"}
 	}
-	// Use URL encoded target path as filename
-	return filepath.Join(update.cfg.LocalTargetsDir, url.PathEscape(tf.Path)), nil
+	if tf.Path == "" {
+		return "", &metadata.ErrValue{Msg: "target path must not be empty"}
+	}
+	return filepath.Join(update.cfg.LocalTargetsDir, escapeTargetCacheName(tf.Path)), nil
+}
+
+const upperHex = "0123456789ABCDEF"
+
+// escapeTargetCacheName encodes a TUF target path into a single regular
+// filename that is safe and collision-free across POSIX, macOS, and Windows
+// filesystems (including case-insensitive filesystems).
+//
+// Like url.PathEscape, it uses RFC 3986 percent-encoding, and additionally
+// percent-encodes:
+//   - ":" (%3A), which starts an NTFS Alternate Data Stream or is illegal on
+//     FAT/exFAT;
+//   - ASCII uppercase letters "A"-"Z" (%41-%5A), so targets that differ only
+//     in ASCII case (e.g. "A.txt" and "a.txt") map to distinct names on
+//     case-insensitive filesystems (non-ASCII bytes are already percent-encoded);
+//   - trailing "." bytes (%2E), avoiding "." / ".." directory references on
+//     all platforms and Windows trailing-dot normalization ("foo." -> "foo");
+//   - the leading character of Windows reserved DOS device names (CON, PRN,
+//     AUX, NUL, COM1-COM9, LPT1-LPT9, CONIN$, CONOUT$, bare or before "."),
+//     so writing the cached file never targets a Windows device.
+//
+// Because every literal "%" is encoded as "%25" and no unescaped character is
+// an ASCII uppercase letter or non-ASCII byte,
+// url.PathUnescape(strings.ToLower(out)) recovers targetPath losslessly,
+// guaranteeing no collisions even under case-folding.
+func escapeTargetCacheName(targetPath string) string {
+	trailingDotStart := len(targetPath)
+	for trailingDotStart > 0 && targetPath[trailingDotStart-1] == '.' {
+		trailingDotStart--
+	}
+
+	var b strings.Builder
+	b.Grow(len(targetPath))
+	for i := range len(targetPath) {
+		c := targetPath[i]
+		if i < trailingDotStart && isSafeTargetCacheByte(c) {
+			b.WriteByte(c)
+			continue
+		}
+		b.WriteByte('%')
+		b.WriteByte(upperHex[c>>4])
+		b.WriteByte(upperHex[c&0x0F])
+	}
+
+	escaped := b.String()
+	if isWindowsReservedName(escaped) {
+		c := escaped[0]
+		return string([]byte{'%', upperHex[c>>4], upperHex[c&0x0F]}) + escaped[1:]
+	}
+	return escaped
+}
+
+// isSafeTargetCacheByte reports whether c may appear unescaped in a local
+// target cache filename. It matches url.PathEscape's unescaped set minus ":"
+// and ASCII uppercase letters "A"-"Z".
+func isSafeTargetCacheByte(c byte) bool {
+	if 'a' <= c && c <= 'z' || '0' <= c && c <= '9' {
+		return true
+	}
+	switch c {
+	case '-', '_', '.', '~', '$', '&', '+', '=', '@':
+		return true
+	}
+	return false
+}
+
+// isWindowsReservedName reports whether name matches a Windows reserved DOS
+// device name (bare or with any dot-separated extension, case-insensitively).
+func isWindowsReservedName(name string) bool {
+	base, _, _ := strings.Cut(name, ".")
+	base = strings.TrimRight(base, " ")
+	switch len(base) {
+	case 3:
+		return strings.EqualFold(base, "CON") ||
+			strings.EqualFold(base, "PRN") ||
+			strings.EqualFold(base, "AUX") ||
+			strings.EqualFold(base, "NUL")
+	case 4:
+		if base[3] < '1' || base[3] > '9' {
+			return false
+		}
+		prefix := base[:3]
+		return strings.EqualFold(prefix, "COM") || strings.EqualFold(prefix, "LPT")
+	case 6:
+		return strings.EqualFold(base, "CONIN$")
+	case 7:
+		return strings.EqualFold(base, "CONOUT$")
+	default:
+		return false
+	}
 }
 
 // preferredTargetHashAlgorithms lists, in order of preference, the hash

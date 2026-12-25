@@ -22,6 +22,10 @@ import (
 	"crypto/sha512"
 	"encoding/hex"
 	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -189,5 +193,253 @@ func TestDownloadTargetHashPrefixSplitsOnForwardSlashOnly(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, []string{tt.wantURL}, rec.urls)
 		})
+	}
+}
+
+type targetMapFetcher struct {
+	baseURL string
+	data    map[string][]byte
+}
+
+func (f *targetMapFetcher) DownloadFile(urlPath string, _ int64, _ time.Duration) ([]byte, error) {
+	key := strings.TrimPrefix(urlPath, f.baseURL)
+	data, ok := f.data[key]
+	if !ok {
+		return nil, fmt.Errorf("unexpected target URL %q (key %q)", urlPath, key)
+	}
+	return data, nil
+}
+
+func TestEscapeTargetCacheName(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{input: "plain.txt", want: "plain.txt"},
+		{input: "a/b/doc.txt", want: "a%2Fb%2Fdoc.txt"},
+		{input: "a:b", want: "a%3Ab"},
+		{input: ":stream", want: "%3Astream"},
+		{input: "sha256:deadbeef", want: "sha256%3Adeadbeef"},
+		{input: "foo", want: "foo"},
+		{input: "foo.", want: "foo%2E"},
+		{input: "foo..", want: "foo%2E%2E"},
+		{input: ".", want: "%2E"},
+		{input: "..", want: "%2E%2E"},
+		{input: ".hidden", want: ".hidden"},
+		{input: "A.txt", want: "%41.txt"},
+		{input: "a.txt", want: "a.txt"},
+		{input: "NUL", want: "%4E%55%4C"},
+		{input: "nul", want: "%6Eul"},
+		{input: "Nul", want: "%4Eul"},
+		{input: "nul.txt", want: "%6Eul.txt"},
+		{input: "nul..txt", want: "%6Eul..txt"},
+		{input: "nul.", want: "nul%2E"},
+		{input: "NUL.txt", want: "%4E%55%4C.txt"},
+		{input: "con", want: "%63on"},
+		{input: "prn.txt", want: "%70rn.txt"},
+		{input: "aux", want: "%61ux"},
+		{input: "com1", want: "%63om1"},
+		{input: "com9.bin", want: "%63om9.bin"},
+		{input: "lpt1", want: "%6Cpt1"},
+		{input: "lpt9.tar.gz", want: "%6Cpt9.tar.gz"},
+		{input: "conin$", want: "%63onin$"},
+		{input: "conout$.txt", want: "%63onout$.txt"},
+		{input: "CONIN$", want: "%43%4F%4E%49%4E$"},
+		{input: "com0", want: "com0"},
+		{input: "com\u00b9", want: "com%C2%B9"},
+		{input: "ä.txt", want: "%C3%A4.txt"},
+		{input: "Ä.txt", want: "%C3%84.txt"},
+		{input: "100%A", want: "100%25%41"},
+		{input: "%6Eul", want: "%256%45ul"},
+		{input: "%6eul", want: "%256eul"},
+		{input: "a%3Ab", want: "a%253%41b"},
+		{input: "%2E", want: "%252%45"},
+	}
+
+	seenFolded := make(map[string]string, len(tests))
+	for _, tt := range tests {
+		t.Run(tt.input, func(t *testing.T) {
+			got := escapeTargetCacheName(tt.input)
+			assert.Equal(t, tt.want, got)
+			assert.True(t, filepath.IsLocal(got), "escaped name %q must be a local path", got)
+			assert.False(t, isWindowsReservedName(got), "escaped name %q must not be a Windows reserved device name", got)
+			assert.False(t, strings.ContainsAny(got, "<>:\"/\\|?*"), "escaped name %q contains forbidden filename character", got)
+			assert.False(t, strings.HasSuffix(got, ".") || strings.HasSuffix(got, " "), "escaped name %q must not end in dot or space", got)
+
+			unescaped, err := url.PathUnescape(strings.ToLower(got))
+			require.NoError(t, err)
+			assert.Equal(t, tt.input, unescaped)
+
+			folded := strings.ToLower(got)
+			if prev, exists := seenFolded[folded]; exists {
+				t.Errorf("case-folded collision between %q and %q: both map to %q", prev, tt.input, folded)
+			}
+			seenFolded[folded] = tt.input
+		})
+	}
+}
+
+func TestGenerateTargetFilePathEmptyPath(t *testing.T) {
+	repo := simulator.NewTestRepository(t)
+	cfg, err := repo.GetUpdaterConfig()
+	require.NoError(t, err)
+	cfg.LocalTargetsDir = t.TempDir()
+	up, err := New(cfg)
+	require.NoError(t, err)
+
+	_, err = up.generateTargetFilePath(&metadata.TargetFiles{Path: ""})
+	assert.ErrorIs(t, err, &metadata.ErrValue{})
+}
+
+func TestDownloadTargetLocalCacheSpecialNames(t *testing.T) {
+	// Targets with Windows reserved device names, colons (NTFS ADS), trailing
+	// dots, or "." / ".." must persist as regular files inside LocalTargetsDir
+	// and be found by FindCachedTarget (#824).
+	const baseURL = "https://example.com/targets/"
+	payload := []byte("payload")
+
+	names := []string{
+		"plain.txt",
+		"NUL",
+		"nul",
+		"nul.txt",
+		"CON",
+		"con.txt",
+		"PRN",
+		"AUX",
+		"COM1",
+		"com9.bin",
+		"LPT1",
+		"lpt9.txt",
+		"CONIN$",
+		"conin$",
+		"CONOUT$",
+		"conout$.txt",
+		"a:b",
+		":stream",
+		"sha256:deadbeef",
+		"foo.",
+		"foo..",
+		".",
+		"..",
+		"dir/sub/file.txt",
+	}
+
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			repo := simulator.NewTestRepository(t)
+			cfg, err := repo.GetUpdaterConfig()
+			require.NoError(t, err)
+			cfg.DisableLocalCache = false
+			cfg.PrefixTargetsWithHash = false
+			cfg.LocalTargetsDir = t.TempDir()
+			cfg.Fetcher = &targetMapFetcher{
+				baseURL: baseURL,
+				data:    map[string][]byte{name: payload},
+			}
+
+			up, err := New(cfg)
+			require.NoError(t, err)
+
+			tf, err := metadata.TargetFile().FromBytes(name, payload)
+			require.NoError(t, err)
+
+			localPath, data, err := up.DownloadTarget(tf, "", baseURL)
+			require.NoError(t, err)
+			assert.Equal(t, payload, data)
+			assert.Equal(t, cfg.LocalTargetsDir, filepath.Dir(localPath))
+			assert.True(t, filepath.IsLocal(filepath.Base(localPath)))
+
+			onDisk, err := os.ReadFile(localPath)
+			require.NoError(t, err)
+			assert.Equal(t, payload, onDisk)
+
+			entries, err := os.ReadDir(cfg.LocalTargetsDir)
+			require.NoError(t, err)
+			require.Len(t, entries, 1)
+			assert.Equal(t, filepath.Base(localPath), entries[0].Name())
+			info, err := entries[0].Info()
+			require.NoError(t, err)
+			assert.True(t, info.Mode().IsRegular())
+			assert.Equal(t, int64(len(payload)), info.Size())
+
+			cachedPath, cachedData, err := up.FindCachedTarget(tf, "")
+			require.NoError(t, err)
+			assert.Equal(t, localPath, cachedPath)
+			assert.Equal(t, payload, cachedData)
+		})
+	}
+}
+
+func TestDownloadTargetLocalCacheDistinctTargetsNoCollision(t *testing.T) {
+	// Distinct targets whose names differ only in ASCII case, trailing dots,
+	// colons, or percent-encoding must not overwrite one another in the local
+	// target cache (#824).
+	const baseURL = "https://example.com/targets/"
+	targets := []struct {
+		name    string
+		content []byte
+	}{
+		{name: "A.txt", content: []byte("upper-A")},
+		{name: "a.txt", content: []byte("lower-a")},
+		{name: "README.md", content: []byte("readme-upper")},
+		{name: "Readme.md", content: []byte("readme-mixed")},
+		{name: "readme.md", content: []byte("readme-lower")},
+		{name: "foo", content: []byte("foo-plain")},
+		{name: "foo.", content: []byte("foo-dot")},
+		{name: "foo..", content: []byte("foo-two-dots")},
+		{name: "a", content: []byte("just-a")},
+		{name: "a:b", content: []byte("colon-b")},
+		{name: "a%3Ab", content: []byte("literal-pct-3A")},
+		{name: "NUL", content: []byte("upper-nul")},
+		{name: "nul", content: []byte("lower-nul")},
+		{name: "Nul", content: []byte("mixed-nul")},
+		{name: "%6Eul", content: []byte("literal-pct-6E")},
+		{name: "%6eul", content: []byte("literal-pct-6e")},
+		{name: ".", content: []byte("single-dot")},
+		{name: "..", content: []byte("double-dot")},
+		{name: "%2E", content: []byte("literal-pct-2E")},
+	}
+
+	contentMap := make(map[string][]byte, len(targets))
+	tfs := make([]*metadata.TargetFiles, len(targets))
+	for i, tc := range targets {
+		contentMap[tc.name] = tc.content
+		tf, err := metadata.TargetFile().FromBytes(tc.name, tc.content)
+		require.NoError(t, err)
+		tfs[i] = tf
+	}
+
+	repo := simulator.NewTestRepository(t)
+	cfg, err := repo.GetUpdaterConfig()
+	require.NoError(t, err)
+	cfg.DisableLocalCache = false
+	cfg.PrefixTargetsWithHash = false
+	cfg.LocalTargetsDir = t.TempDir()
+	cfg.Fetcher = &targetMapFetcher{
+		baseURL: baseURL,
+		data:    contentMap,
+	}
+
+	up, err := New(cfg)
+	require.NoError(t, err)
+
+	downloadedPaths := make([]string, len(targets))
+	for i, tf := range tfs {
+		localPath, data, err := up.DownloadTarget(tf, "", baseURL)
+		require.NoError(t, err, "target %q", tf.Path)
+		assert.Equal(t, targets[i].content, data)
+		downloadedPaths[i] = localPath
+	}
+
+	entries, err := os.ReadDir(cfg.LocalTargetsDir)
+	require.NoError(t, err)
+	assert.Len(t, entries, len(targets))
+
+	for i, tf := range tfs {
+		cachedPath, cachedData, err := up.FindCachedTarget(tf, "")
+		require.NoError(t, err, "target %q", tf.Path)
+		assert.Equal(t, downloadedPaths[i], cachedPath, "target %q", tf.Path)
+		assert.Equal(t, targets[i].content, cachedData, "target %q", tf.Path)
 	}
 }
