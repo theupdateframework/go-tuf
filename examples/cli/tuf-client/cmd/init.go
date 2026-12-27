@@ -94,7 +94,7 @@ func InitializeCmd() error {
 
 	// Save the trusted root.json file to the metadata folder so it is available for future operations (if we haven't downloaded it)
 	if copyTrusted {
-		err = os.WriteFile(filepath.Join(localMetadataDir, rootPath), rootBytes, 0644)
+		err = os.WriteFile(filepath.Join(localMetadataDir, fmt.Sprintf("%s.json", metadata.ROOT)), rootBytes, 0644)
 		if err != nil {
 			return err
 		}
