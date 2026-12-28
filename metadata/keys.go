@@ -45,6 +45,8 @@ const (
 	KeySchemeECDSA_SHA2_P256      = "ecdsa-sha2-nistp256"
 	KeySchemeECDSA_SHA2_P384      = "ecdsa-sha2-nistp384"
 	KeySchemeRSASSA_PSS_SHA256    = "rsassa-pss-sha256"
+	KeySchemeRSASSA_PSS_SHA384    = "rsassa-pss-sha384"
+	KeySchemeRSASSA_PSS_SHA512    = "rsassa-pss-sha512"
 	KeySchemeMLDSA44              = "ml-dsa-44/1"
 	KeySchemeMLDSA65              = "ml-dsa-65/1"
 	KeySchemeMLDSA87              = "ml-dsa-87/1"
